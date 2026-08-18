@@ -53,10 +53,23 @@ class CacheTests(unittest.TestCase):
         self.assertNotIn("tokens", got.raw_metadata)
         self.assertTrue(got.raw_metadata.get("cached"))
 
-    def test_time_sensitive_never_cached(self) -> None:
+    def test_time_sensitive_uses_short_ttl(self) -> None:
         cache.clear()
         cache.put("fake", "现在价格多少", "auto", 8, _result())
-        self.assertIsNone(cache.get("fake", "现在价格多少", "auto", 8))
+        # 时效敏感仍缓存：60s 内命中，但 TTL 是短值
+        self.assertIsNotNone(cache.get("fake", "现在价格多少", "auto", 8))
+        files = list(Path(self.tmp.name).glob("*.json"))
+        self.assertTrue(files)
+        ttl = json.loads(files[0].read_text(encoding="utf-8")).get("ttl")
+        self.assertEqual(ttl, 60.0)
+
+    def test_non_time_sensitive_uses_long_ttl(self) -> None:
+        cache.clear()
+        cache.put("fake", "解释什么是TCP", "auto", 8, _result())
+        files = list(Path(self.tmp.name).glob("*.json"))
+        self.assertTrue(files)
+        ttl = json.loads(files[0].read_text(encoding="utf-8")).get("ttl")
+        self.assertEqual(ttl, 600.0)
 
     def test_empty_result_not_cached(self) -> None:
         cache.clear()

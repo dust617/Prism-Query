@@ -51,6 +51,11 @@ def choose(query: str, used: set[str], level: SearchLevel,
     """
     cap = choose_capability(query)
     is_zh = bool(_ZH.search(query))
+    # 混语言 query（英文产品名 + 中文话题，如 "Exa 优缺点"）：
+    # 需要能同时处理中英文的源（zh+global 双语），纯中文关键词源效果差。
+    # 用显式 ASCII 边界（Unicode \b 会把中文当词字符，"是TCP" 识别不出）
+    has_proper_en = bool(re.search(
+        r"(?<![A-Za-z0-9])[A-Z][a-zA-Z0-9]{2,}(?![A-Za-z0-9])", query))
 
     # 1) 先找"最适合"的：支持所需能力的 Provider
     candidates = [p for p in available()
@@ -70,6 +75,10 @@ def choose(query: str, used: set[str], level: SearchLevel,
         if is_zh:
             if "zh" in p.capabilities:
                 s += 4
+            # 含英文产品名时，双语能力（zh+global）源明显更合适
+            if has_proper_en and "zh" in p.capabilities and \
+                    "global" in p.capabilities:
+                s += 3
         else:
             if "global" in p.capabilities:
                 s += 2

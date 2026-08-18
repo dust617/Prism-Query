@@ -5,9 +5,9 @@
     - 缓存命中直接返回上次结果，省 token、省耗时。
 
 安全边界：
-    - 只缓存"非时效"问题。时效/价格/舆情类（见 trigger.is_time_sensitive）
-      结果会随时间变化，一律不缓存（既不读也不写）。
-    - TTL 默认 600s，环境变量 SEARCHBRAIN_CACHE_TTL 可调（秒）。
+    - 时效/价格/舆情类问题（见 trigger.is_time_sensitive）TTL 更短（默认 60s），
+      避免给明显过时信息；非时效问题用长 TTL（默认 600s）。
+    - TTL 可调：SEARCHBRAIN_CACHE_TTL（长）/ SEARCHBRAIN_CACHE_TTL_FRESH（短，秒）。
     - 环境变量 SEARCHBRAIN_DISABLE_CACHE=1 可整体关闭。
     - 缓存目录默认 ~/.searchbrain/cache（可用 SEARCHBRAIN_CACHE_DIR 覆盖），
       不入仓库，内容为 ProviderResult 的 JSON 序列化（无凭据）。
@@ -75,10 +75,22 @@ def _from_dict(d: dict) -> ProviderResult:
     )
 
 
+def _ttl_for(query: str) -> float:
+    """时效敏感问题用短 TTL（默认 60s），避免给明显过时信息；其余用长 TTL。
+
+    之前是时效/强信号 query 完全跳过缓存，但实测触发的搜索几乎都带时效/强信号，
+    导致缓存实际适用面为 0。改为：时效敏感仍可缓存，只是 TTL 短，
+    60 秒内重复搜索的结果不会变化，缓存照样省钱省时。
+    """
+    if is_time_sensitive(query):
+        return float(os.environ.get("SEARCHBRAIN_CACHE_TTL_FRESH", "60") or "60")
+    return _ttl()
+
+
 def get(provider: str, query: str, mode: str,
         max_results: int) -> ProviderResult | None:
-    """命中则返回 ProviderResult，否则 None。时效问题与关闭状态一律不读。"""
-    if disabled() or is_time_sensitive(query):
+    """命中则返回 ProviderResult，否则 None。关闭状态一律不读。"""
+    if disabled():
         return None
     p = _path(_key(provider, query, mode, max_results))
     if not p.exists():
@@ -91,7 +103,7 @@ def get(provider: str, query: str, mode: str,
         except OSError:
             pass
         return None
-    if time.time() - float(data.get("ts", 0)) > float(data.get("ttl", _ttl())):
+    if time.time() - float(data.get("ts", 0)) > float(data.get("ttl", _ttl_for(query))):
         return None
     result = _from_dict(data.get("result", {}))
     # 命中：本次没有新花费/新耗时，避免用量日志与 trace 重复统计
@@ -106,14 +118,14 @@ def get(provider: str, query: str, mode: str,
 
 def put(provider: str, query: str, mode: str, max_results: int,
         result: ProviderResult) -> None:
-    """写入缓存。时效问题 / 关闭状态 / 空结果不写。"""
-    if disabled() or is_time_sensitive(query):
+    """写入缓存。关闭状态 / 空结果不写。时效敏感写短 TTL。"""
+    if disabled():
         return
     if not result.items and not result.answer:
         return
     try:
         _dir().mkdir(parents=True, exist_ok=True)
-        payload = {"ts": time.time(), "ttl": _ttl(),
+        payload = {"ts": time.time(), "ttl": _ttl_for(query),
                    "result": _to_dict(result)}
         _path(_key(provider, query, mode, max_results)).write_text(
             json.dumps(payload, ensure_ascii=False, default=str),
