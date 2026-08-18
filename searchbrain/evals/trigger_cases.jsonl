@@ -26,3 +26,11 @@
 {"query": "TCP 和 UDP 有什么区别", "expected_search": false}
 {"query": "翻译:今天天气很好", "expected_search": false}
 {"query": "写一个 Python 爬虫示例", "expected_search": false}
+{"query": "查 OpenAI 官方 API 定价和限流", "expected_search": true}
+{"query": "帮我看看跨境电商在巴西 Shopee 卖家居用品的市场机会", "expected_search": true}
+{"query": "这个 GitHub 开源项目活跃度和 issue 多不多", "expected_search": true}
+{"query": "Python 现在还是 3.11 吗", "expected_search": true}
+{"query": "最近那个 AI 编程工具 Claude Code 到底好用不", "expected_search": true}
+{"query": "比较 Tavily、Exa、Firecrawl 的优缺点", "expected_search": true}
+{"query": "Electron vs Tauri 哪个更适合桌面应用", "expected_search": true}
+{"query": "React 和 Vue 哪个适合新项目", "expected_search": true}

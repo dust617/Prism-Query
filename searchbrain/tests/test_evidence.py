@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from searchbrain.evidence import (_source_type, apply_source_policy, dedupe,
                                   lexical_relevance, normalize)
 from searchbrain.models import Evidence, ProviderResult, SearchItem
-from searchbrain.policy import classify_intent
+from searchbrain.policy import classify_intent, domain_credibility
 
 
 class SourceTypeTests(unittest.TestCase):
@@ -45,6 +45,18 @@ class AuthorityTests(unittest.TestCase):
                       source_type="web")
         apply_source_policy("随便问问", [ev])
         self.assertEqual(ev.authority, 0.3)
+
+    def test_subquery_preference_raises_authority(self) -> None:
+        # evidence 带 source_pref：偏好类型提到 >=0.95，其他保持 base
+        official_ev = Evidence(url="https://openai.com/docs", title="t",
+                               snippet="s", source_type="official_docs",
+                               source_pref="official")
+        community_ev = Evidence(url="https://github.com/x/y", title="t",
+                                snippet="s", source_type="community",
+                                source_pref="official")
+        apply_source_policy("OpenAI API 定价", [official_ev, community_ev])
+        self.assertEqual(official_ev.authority, 1.0)
+        self.assertEqual(community_ev.authority, 0.2)  # official intent 下 community 基础分
 
 
 class DedupeTests(unittest.TestCase):
@@ -94,6 +106,18 @@ class ClassifyIntentTests(unittest.TestCase):
 
     def test_social(self) -> None:
         self.assertEqual(classify_intent("这个产品的舆情如何"), "social")
+
+
+class DomainCredibilityTests(unittest.TestCase):
+    def test_authoritative_domains_scored_high(self) -> None:
+        self.assertGreater(domain_credibility("https://openai.com/docs"), 0.9)
+        self.assertGreater(domain_credibility("https://github.com/x/y"), 0.9)
+
+    def test_unknown_domain_returns_none(self) -> None:
+        self.assertIsNone(domain_credibility("https://random-blog.example/x"))
+
+    def test_subdomain_matches(self) -> None:
+        self.assertGreater(domain_credibility("https://docs.python.org/3/"), 0.9)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ confidence 综合：证据数量、来源类型多样性、是否有直接答案
 from __future__ import annotations
 
 from .models import Evidence, ProviderResult, SearchLevel
+from .policy import domain_credibility
 
 
 def compute_confidence(query: str, evidences: list[Evidence],
@@ -28,4 +29,9 @@ def compute_confidence(query: str, evidences: list[Evidence],
     if evidences:
         avg_auth = sum(e.authority for e in evidences) / len(evidences)
         conf += min(0.10, avg_auth * 0.10 * 2)
+        # Domain 级可信度：高信誉来源（官方站/技术社区/主流媒体）多 → 略增
+        creds = [domain_credibility(e.url) for e in evidences if e.url]
+        creds = [c for c in creds if c is not None]
+        if creds:
+            conf += min(0.05, sum(creds) / len(creds) * 0.05)
     return round(min(1.0, conf), 2)

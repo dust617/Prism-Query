@@ -79,6 +79,18 @@ class Evidence:
     retrieved_at: Optional[str] = None
     relevance: float = 0.0            # 与问题的相关性
     authority: float = 0.0            # 该类型来源的权威度（由 Policy 决定，非固定）
+    source_pref: str = ""            # 来自子查询/gap 的来源偏好类型（空=无偏好）
+
+
+@dataclass
+class SubQuery:
+    """Query Planner 拆出的子查询：搜什么 + 偏好什么来源类型。
+
+    source_type 偏好（official/community/social/news/technical/web）供
+    Router / Source Policy 使用，把"该信什么来源"反向用于"去哪搜"。
+    """
+    text: str
+    source_type: str = "web"
 
 
 @dataclass

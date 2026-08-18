@@ -53,7 +53,7 @@ def classify_intent(query):
     if re.search(r"github|gitlab|开源|代码|源码|框架|electron|tauri|react|vue|"
                  r"sdk|library|dependency|npm|pip|stackoverflow|技术栈|活跃度|stars|项目仓库", q):
         return "technical"
-    if re.search(r"体验|稳定性|口碑|评价|好用吗|怎么样|坑|问题|bug|反馈|"
+    if re.search(r"体验|稳定性|口碑|评价|好用吗|好用不|好用么|好不好用|怎么样|稳不稳|坑|问题|bug|反馈|"
                  r"experience|stable|reliable|review|issues|bug", q):
         return "experience"
     if re.search(r"舆情|怎么看|讨论|争议|社区|x上|twitter|reddit|论坛|"
@@ -66,3 +66,41 @@ def classify_intent(query):
                  r"spec|how much|price|support|能不能|好不好|收费标准", q):
         return "official"
     return "general"
+
+
+# ---- Domain 级来源可信度 ----
+# 为什么：source_type 只分 5 大类（official/community/social/news/technical），
+# 同一类里不同域名权威差异很大（openai.com 官方 > 某个 .org 站）。这里给高频
+# 高层级域名一个基础可信度（0-1），与 source_type 偏好融合后更精确。
+# 未列出的域名回退到 source_type 偏好（不影响现有行为）。
+import urllib.parse as _urlparse
+
+# 高层级域名 → 基础可信度（按权威度分档）
+_DOMAIN_CRED = [
+    # 一级：官方/权威厂商/机构
+    (("openai.com", "anthropic.com", "microsoft.com", "apple.com",
+      "google.com", "amazon.com", "aliyun.com", "bigmodel.cn",
+      "python.org", "mozilla.org", "w3.org", "github.com",
+      "npmjs.com", "pypi.org", "readthedocs.io"), 0.95),
+    # 二级：高信誉技术社区/文档
+    (("stackoverflow.com", "gitlab.com", "arxiv.org", "developer.mozilla.org",
+      "rust-lang.org", "golang.org", "kubernetes.io"), 0.85),
+    # 三级：主流媒体/行业媒体
+    (("reuters.com", "bloomberg.com", "bbc.com", "techcrunch.com",
+      "theverge.com", "wired.com", "36kr.com", "ithome.com"), 0.8),
+]
+
+
+def domain_credibility(url: str) -> float | None:
+    """返回 url 对应主域名的基础可信度（0-1）；未命中返回 None。"""
+    try:
+        host = (_urlparse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return None
+    if not host:
+        return None
+    for domains, score in _DOMAIN_CRED:
+        for d in domains:
+            if host == d or host.endswith("." + d):
+                return score
+    return None

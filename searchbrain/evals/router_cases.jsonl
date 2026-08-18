@@ -10,3 +10,4 @@
 {"query": "React vs Vue 哪个适合新项目", "expected_cap": "search_code"}
 {"query": "GLM 最新价格", "expected_cap": "search_web"}
 {"query": "巴西 Shopee 家居市场机会", "expected_cap": "search_web"}
+{"query": "Claude Code 到底好用不", "expected_cap": "answer_with_citations"}

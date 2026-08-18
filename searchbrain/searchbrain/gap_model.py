@@ -15,12 +15,9 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.request
 
-from .config import get_key
+from . import llm
 from .models import Evidence, InfoGap, ProviderResult
-
-_URL = "https://api.deepseek.com/chat/completions"
 
 _SYSTEM = (
     "你是搜索任务的信息缺口分析器。你的任务：判断已有搜索结果对回答用户问题"
@@ -53,28 +50,6 @@ def _build_prompt(query: str, evidences: list[Evidence],
     )
 
 
-def _call_model(prompt: str, key: str) -> str | None:
-    body = {
-        "model": "deepseek-chat",
-        "messages": [
-            {"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": prompt},
-        ],
-        "max_tokens": 600,
-        "temperature": 0.2,
-    }
-    req = urllib.request.Request(
-        _URL, data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {key}"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=45) as r:
-            data = json.loads(r.read().decode())
-        return data["choices"][0]["message"]["content"]
-    except Exception:
-        return None
-
-
 def _parse_gaps(text: str) -> list[dict]:
     """从模型输出提取 JSON（容忍被代码块包裹或前后有杂字）。"""
     if not text:
@@ -93,13 +68,12 @@ def _parse_gaps(text: str) -> list[dict]:
 
 def detect_gap_with_model(query: str, evidences: list[Evidence],
                           results: list[ProviderResult]) -> InfoGap | None:
-    """调用小模型检测信息缺口。失败/无缺口返回 None。"""
-    key = get_key("DEEPSEEK_API_KEY")
-    if not key or not evidences:
+    """调用最便宜可用小模型检测信息缺口。失败/无缺口返回 None。"""
+    if not evidences:
         return None
     has_answer = any(r.answer for r in results)
     prompt = _build_prompt(query, evidences, has_answer)
-    text = _call_model(prompt, key)
+    text = llm.call(prompt, system=_SYSTEM)
     if not text:
         return None
     gaps = _parse_gaps(text)

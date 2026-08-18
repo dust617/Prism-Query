@@ -1,0 +1,146 @@
+"""Query Planner：把复杂问题拆成多个子查询。
+
+为什么需要：
+    现在"比较 Tavily、Exa、Firecrawl 的优缺点"会被当成一个整体 query 扔给
+    单个 Provider，可能只覆盖到其中一两个对象；拆成每对象一个子查询，能确保
+    每个对象都被搜到，evidence 更全、交叉验证更可靠。
+
+设计原则（延续项目哲学）：
+    - 规则优先（零成本零延迟）、模型兜底（最便宜可用模型）、可解释
+    - 只拆"明确的多对象/复杂调研"，拆不出就退回原 query（绝不为拆而拆）
+    - 每个子查询带 source_type 偏好，供 Router / Source Policy 使用
+
+拆分层级：
+    1. 规则版（免费）：“比较/对比 A、B、C 的 X” → [A X, B X, C X]
+    2. 模型版（便宜模型自动路由）：复杂调研/分析类问题语义拆分
+    3. 兜底：原 query 单元素
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from . import llm
+from .models import SearchLevel, SubQuery
+
+# 对象分隔符（顿号/逗号/斜杠/和/与/及/英文 and/or/vs）
+_SPLIT = re.compile(r"[,，、/]|和|与|及|\s+(?:and|or|vs)\s+", re.I)
+# 话题噪声（只去虚词/疑问词，保留 优缺点/价格/功能 等有意义名词）
+_TOPIC_NOISE = re.compile(
+    r"比较|对比|哪个|哪家|谁|更适合|谁更好|该选|推荐|的|有|有什么|"
+    r"怎么样|如何|吗|呢|[?？]",
+    re.I,
+)
+
+
+# 复杂信号：规则拆不出、但值得用模型语义拆分的调研/分析/比较类问题
+_MODEL_WORTHY = re.compile(
+    r"分析|调研|研究|比较|对比|格局|趋势|机会|推荐|评估|盘点|"
+    r"哪个|区别|优缺点|市场|行业|竞争|选型|报告|vs",
+    re.I,
+)
+# 模型拆分的系统提示词（输出结构化子查询 + 来源偏好）
+_SPLIT_SYSTEM = (
+    "你是搜索任务的查询规划器。把用户问题拆成 2-4 个更聚焦、可独立搜索的子查询，"
+    "每个子查询标注一个偏好的来源类型（official/community/social/news/technical/web）。"
+    "只输出 JSON，不要输出任何其他文字。"
+)
+
+
+def _split_compare(query: str) -> tuple[list[str], str]:
+    """尝试拆分比较型 query，返回 (对象列表, 话题)。失败返回 ([], '')。"""
+    q = query
+    # 去掉比较前缀（比较/对比/compare/versus）
+    m = re.match(r"^(?:比较|对比|compare|versus)\s*[:：]?\s*(.+)", q, re.I)
+    body = m.group(1) if m else q
+    # 话题边界词：的/哪个/哪家/谁/优缺点/区别/差异/价格/功能/推荐/怎么样
+    b = re.search(r"(?:的|哪个|哪家|谁|优缺点|区别|差异|价格|功能|推荐|怎么样)", body)
+    seg = body[:b.start()] if b else body
+    topic_raw = body[b.start():] if b else ""
+    # 话题：去掉噪声后剩余（如 优缺点/价格/桌面应用）
+    topic = _TOPIC_NOISE.sub(" ", topic_raw)
+    topic = re.sub(r"\s+", " ", topic).strip()
+    # 对象段按分隔符切
+    parts = [p.strip() for p in _SPLIT.split(seg) if p.strip()]
+    if len(parts) < 2:
+        return [], ""
+    # 对象须为简单词/短语，避免把句子碎片当对象
+    for p in parts:
+        if len(p) > 30 or re.search(r"[，。！？；：、]", p):
+            return [], ""
+    return parts, topic
+
+
+def _rule_plan(query: str) -> list[str]:
+    """规则拆分。拆不出返回空（由调用方回退原 query）。"""
+    subjects, topic = _split_compare(query)
+    if not subjects:
+        return []
+    subs = [f"{s} {topic}".strip() for s in subjects]
+    # 拆分后与原 query 相同则无意义
+    if len(subs) < 2 or subs == [query]:
+        return []
+    return subs
+
+
+def _model_plan(query: str) -> list[SubQuery] | None:
+    """用最便宜可用模型做语义拆分；失败返回 None（由调用方回退）。"""
+    prompt = (
+        f"用户问题: {query}\n\n"
+        f"请输出 JSON（字段说明）: "
+        f'{{"sub_queries": [{{"query": "子查询", '
+        f'"source_type": "official/community/social/news/technical/web"}}]}}\n'
+        f"要求: 子查询互相独立、能独立搜索；source_type 表示该子查询最该信"
+        f"哪类来源；如果问题本身已是单个简单问题，返回空数组。"
+    )
+    text = llm.call(prompt, system=_SPLIT_SYSTEM, max_tokens=400,
+                    temperature=0.2)
+    if not text:
+        return None
+    return _parse_subqueries(text, query)
+
+
+def _parse_subqueries(text: str, original: str) -> list[SubQuery] | None:
+    """从模型输出提取子查询 JSON；不足 2 个或无效应返回 None。"""
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    out: list[SubQuery] = []
+    for s in data.get("sub_queries") or []:
+        if not isinstance(s, dict):
+            continue
+        q = (s.get("query") or "").strip()
+        if not q or q == original:
+            continue
+        st = str(s.get("source_type", "web")).strip().lower()
+        if st not in ("official", "community", "social", "news", "technical",
+                      "web"):
+            st = "web"
+        out.append(SubQuery(text=q, source_type=st))
+    return out if len(out) >= 2 else None
+
+
+def plan(query: str, level: SearchLevel) -> list[SubQuery]:
+    """把 query 拆成子查询列表。
+
+    - S1/S2 简单问题不拆（成本敏感，单次搜索足够）
+    - S3/S4：规则版（免费）优先，复杂问题用最便宜模型兜底，拆不出回原 query
+    """
+    # 只在较深档位考虑拆分；简单事实问题不值得拆
+    if level not in (SearchLevel.S3, SearchLevel.S4):
+        return [SubQuery(text=query)]
+    # 1) 规则版：多对象比较/选择（免费、快、可解释）
+    subs = _rule_plan(query)
+    if subs:
+        return [SubQuery(text=s) for s in subs]
+    # 2) 模型版：复杂问题语义拆分（最便宜可用模型，失败回退原 query）
+    if _MODEL_WORTHY.search(query):
+        model_subs = _model_plan(query)
+        if model_subs:
+            return model_subs
+    # 3) 兜底：不拆
+    return [SubQuery(text=query)]

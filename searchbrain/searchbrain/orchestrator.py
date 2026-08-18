@@ -14,9 +14,11 @@ from .evidence import (apply_source_policy, assess, dedupe, detect_gap,
                        lexical_relevance, normalize)
 from .gap_model import detect_gap_with_model
 from .models import (Evidence, InfoGap, ProviderResult, SearchLevel,
-                     SearchMode, SearchRequest, SearchResponse, SearchTrace)
+                     SearchMode, SearchRequest, SearchResponse, SearchTrace,
+                     SubQuery)
 from .providers.base import available, get
 from .providers.register import load_providers
+from .planner import plan
 from .router import choose, choose_capability
 from .trigger import compute_need_score
 from . import usage as _usage
@@ -119,6 +121,10 @@ def search(request: SearchRequest | str,
     used: set[str] = set()
     last_gap: InfoGap | None = None
     model_gap_checked = False
+    # Query Planner：复杂问题拆子查询，逐个搜索（保证每个对象都被覆盖）
+    pending: list[SubQuery] = plan(request.query, level)
+    pending_idx = 0
+    current_pref: str = ""  # 当前搜索子查询/缺口的来源偏好（影响证据权威度）
 
     while True:
         # 预算不足时：有明确缺口且预算可升级 → 动态升级；否则停止
@@ -129,9 +135,19 @@ def search(request: SearchRequest | str,
                 trace.stop_reason = "budget_exhausted"
                 break
 
-        # Research Loop：若有缺口建议的新查询，用它演进补搜（而非原 query）
-        loop_query = (last_gap.suggested_query or request.query) \
-            if last_gap and last_gap.suggested_query else request.query
+        # 取下一个待搜 query：优先 Research Loop 建议，其次计划里的子查询，
+        # 最后回退原 query（与原行为一致）
+        if last_gap and last_gap.suggested_query:
+            loop_query = last_gap.suggested_query
+            current_pref = last_gap.preferred_source_type or ""
+        elif pending_idx < len(pending):
+            sq = pending[pending_idx]
+            loop_query = sq.text
+            current_pref = sq.source_type
+            pending_idx += 1
+        else:
+            loop_query = request.query
+            current_pref = ""
         cap = choose_capability(loop_query)
         pname = choose(loop_query, used, level, request)
         if pname is None:
@@ -162,9 +178,17 @@ def search(request: SearchRequest | str,
         trace.estimated_cost += result.estimated_cost
 
         # 决策平面 Source Policy：证据层归一化 + 权威度赋值
-        evidences = dedupe(evidences + normalize(result), request.max_results)
+        # （子查询/gap 定了来源偏好时，给本轮新证据打标，排序时该来源优先）
+        new_evs = normalize(result)
+        if current_pref and current_pref != "web":
+            for e in new_evs:
+                e.source_pref = current_pref
+        evidences = dedupe(evidences + new_evs, request.max_results)
         evidences = apply_source_policy(request.query, evidences)
 
+        # 计划内的子查询还没搜完 → 继续（保证每个对象都被覆盖，不提前判足够）
+        if pending_idx < len(pending):
+            continue
         # 足够？→ 停止
         if assess(request.query, evidences, results, level):
             trace.stop_reason = "sufficient_information"

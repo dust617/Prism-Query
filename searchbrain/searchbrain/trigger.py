@@ -15,14 +15,15 @@ import re
 
 # ---- 各维度关键词（中英文）----
 _FRESHNESS = re.compile(
-    r"最新|现在|当前|今天|昨天|今年|本月|本周|最近|刚刚|最新版|多久|何时|"
-    r"价格|收费|涨价|降价|版本|发布|宣布|更新|上线|推出|行情|动态|新闻|走势|"
+    r"最新|现在|当前|今天|昨天|今年|本月|本周|最近|刚刚|最新版|现在还是|多久|何时|"
+    r"价格|收费|涨价|降价|定价|报价|资费|限流|额度|收费标准|版本|发布|宣布|更新|上线|推出|行情|动态|新闻|走势|"
     r"202[0-9]|最新状态|current|latest|new|news|price|pricing|release|"
     r"version|update|today|now|recent|2026|2027"
 )
 _VERIFIABLE = re.compile(
-    r"支持吗|支持.*吗|多少钱|收费|价格|是否|对不对|真假的|谁|哪个|哪家|"
+    r"支持吗|支持.*吗|多少钱|收费|价格|定价|报价|资费|限流|额度|是否|对不对|真假的|谁|哪个|哪家|"
     r"有没有|存在|API|MCP|文档|官方|网址|链接|怎么用|怎么买|在哪|"
+    r"市场|前景|空间|机会|赛道|出海|跨境电商|活跃度|stars|star|issue|github|开源|下载量|"
     r"support|api|mcp|docs|official|how much|price|is it|does .* support|exists"
 )
 _UNCERTAINTY = re.compile(
@@ -35,7 +36,7 @@ _ACCURACY = re.compile(
     r"version|number|date|policy|regulation|percent|\d{4}"
 )
 _USER_SOURCE = re.compile(
-    r"给我.*来源|要.*引用|出处|引用|来源|查一下|搜一下|最新|source|citation|"
+    r"给我.*来源|要.*引用|出处|引用|来源|查一下|搜一下|帮我看看|帮我查|帮我找|帮我搜|最新|source|citation|"
     r"reference|cite|find|search"
 )
 # 比较/调研类：答案依赖多个对象的外部实际信息，且通常需查证最新情况
@@ -51,11 +52,15 @@ _NO_SEARCH = re.compile(
 )
 # 强信号：命中即强烈倾向搜索（时效/舆情/价格类——模型无法凭空给出真实外部信息）
 _STRONG = re.compile(
-    r"最新|最近|近期|最新动态|何时|什么时候|价格|多少钱|售价|版本|发布|宣布|涨价|降价|推出|202[0-9]|"
+    r"最新|最近|近期|最新动态|现在还是|最新版|最新版本|还是.{0,4}吗|何时|什么时候|价格|多少钱|定价|售价|版本|发布|宣布|涨价|降价|推出|202[0-9]|"
     r"评价|怎么看|舆情|口碑|反馈|x上|twitter|reddit|大家觉得|风评|"
     r"该不该|值不值得|要不要|是否应该|适合吗|值得吗|"
+    r"优缺点|评测|测评|推荐|哪个好|哪个更|哪个适合|哪个更适合|选型|该选|"
     r"(分析|调研|研究|盘点|评估).{0,6}(市场|行业|格局|竞争|趋势|机会|电商|工具|产品|领域)|"
     r"(市场|行业|格局|竞争|趋势|机会).{0,4}(分析|调研|研究)|"
+    r"官方.{0,4}(定价|价格|文档|参数|限流|api|资费)|"
+    r"市场机会|市场前景|市场空间|跨境电商|出海|赛道|"
+    r"活跃度|star数|stars|下载量|issues?多|"
     r"latest|price|pricing|version|release|review|sentiment|feedback|cost"
 )
 

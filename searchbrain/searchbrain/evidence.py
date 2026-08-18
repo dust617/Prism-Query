@@ -62,17 +62,25 @@ _SRC_TO_POLICY = {"official_docs": "official"}
 
 
 def apply_source_policy(query: str, evidences: list[Evidence]) -> list[Evidence]:
-    """用 Source Policy 给证据的来源类型赋权威度（相对问题类型）。
+    """用 Source Policy 给证据的来源类型赋权威度（相对问题类型 + 子查询偏好）。
 
     权威度是"相对问题类型"的：查官方参数时 official 来源权威最高，
     查体验口碑时 community 来源最高——不是域名固定权重。
+    若证据带 source_pref（来自子查询/gap 的来源偏好），该偏好的来源类型
+    权威度被提升到 >=0.95，让"该信什么来源"真正影响排序结果。
     """
     from .policy import classify_intent, _PREF
     intent = classify_intent(query)
     pref = _PREF.get(intent, _PREF["general"])
     for e in evidences:
         policy_key = _SRC_TO_POLICY.get(e.source_type, e.source_type)
-        e.authority = pref.get(policy_key, 0.3)
+        base = pref.get(policy_key, 0.3)
+        if e.source_pref:
+            pref_key = _SRC_TO_POLICY.get(e.source_pref, e.source_pref)
+            auth = max(base, 0.95) if policy_key == pref_key else base
+        else:
+            auth = base
+        e.authority = auth
     return evidences
 
 
