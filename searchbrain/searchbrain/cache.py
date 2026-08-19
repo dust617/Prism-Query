@@ -109,7 +109,8 @@ def get(provider: str, query: str, mode: str,
     # 命中：本次没有新花费/新耗时，避免用量日志与 trace 重复统计
     result.estimated_cost = 0.0
     result.latency_ms = 0
-    meta = dict(result.raw_metadata)
+    # 防御：旧缓存/异常 Provider 的 raw_metadata 可能不是 dict
+    meta = dict(result.raw_metadata) if isinstance(result.raw_metadata, dict) else {}
     meta["cached"] = True
     meta.pop("tokens", None)
     result.raw_metadata = meta

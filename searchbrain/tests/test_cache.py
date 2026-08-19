@@ -92,6 +92,17 @@ class CacheTests(unittest.TestCase):
         cache.put("fake", "解释什么是TCP", "auto", 8, _result())
         self.assertIsNone(cache.get("fake", "解释什么是TCP", "auto", 8))
 
+    def test_non_dict_raw_metadata_does_not_crash(self) -> None:
+        # 回归：旧版 glm 曾把 search_intent（list）直接当 raw_metadata，
+        # 缓存命中时 dict(list) 会崩。防御后应正常命中
+        cache.clear()
+        r = _result()
+        r.raw_metadata = ["intent-a", "intent-b"]  # 非 dict 的脏数据
+        cache.put("fake", "解释什么是TCP", "auto", 8, r)
+        got = cache.get("fake", "解释什么是TCP", "auto", 8)
+        self.assertIsNotNone(got)
+        self.assertTrue(got.raw_metadata.get("cached"))
+
     def test_clear_and_stats(self) -> None:
         cache.clear()
         cache.put("fake", "解释什么是TCP", "auto", 8, _result())

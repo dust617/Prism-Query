@@ -54,18 +54,41 @@ class VolcProvider(SearchProvider):
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
                                   raw_metadata={"error": str(exc)})
-        # 提取 web_search_call（是否触发搜索）、最终回答和 token 消耗
+        # 提取 web_search_call（是否触发搜索）、最终回答、引用条目和 token 消耗。
+        # 引用条目来自 message content 的 annotations（url_citation，同 OpenAI 格式）：
+        # 火山方舟联网插件返回真实引用，提取后能进入证据层（不再只是 answer-only）。
         searched = False
-        text = ""
+        text_parts: list[str] = []
+        items = []
+        seen: set[str] = set()
         for o in data.get("output", []):
             if o.get("type") == "web_search_call":
                 searched = True
-            elif o.get("type") == "message" and o.get("content"):
-                text = o["content"][0].get("text", "")
+            elif o.get("type") == "message":
+                msg_texts: list[str] = []
+                for c in o.get("content") or []:
+                    if not isinstance(c, dict):
+                        continue
+                    t = c.get("text")
+                    if isinstance(t, str) and t.strip():
+                        msg_texts.append(t)
+                    for a in c.get("annotations") or []:
+                        if isinstance(a, dict) and a.get("type") == "url_citation" \
+                                and isinstance(a.get("url"), str):
+                            u = a["url"]
+                            if u not in seen:
+                                seen.add(u)
+                                items.append(SearchItem(
+                                    title=str(a.get("title") or u), url=u,
+                                    source=self.name))
+                if msg_texts:
+                    text_parts = msg_texts  # 保留最后一条 message 的文本块
+        text = "\n".join(text_parts).strip()
         usage = data.get("usage", {})
         tokens = usage.get("total_tokens", 0)
         return ProviderResult(provider=self.name, query=request.query,
-                              items=[], answer=text or None,
+                              items=items[:request.max_results],
+                              answer=text or None,
                               raw_metadata={"searched": searched,
                                             "tokens": tokens},
                               estimated_cost=0.005)

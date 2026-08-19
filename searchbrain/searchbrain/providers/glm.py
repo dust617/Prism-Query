@@ -56,5 +56,5 @@ class GLMProvider(SearchProvider):
             ))
         return ProviderResult(provider=self.name, query=request.query,
                               items=items,
-                              raw_metadata=data.get("search_intent", []),
+                              raw_metadata={"search_intent": data.get("search_intent", [])},
                               estimated_cost=0.005)

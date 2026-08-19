@@ -34,12 +34,33 @@ def _ensure_providers() -> None:
         _loaded = True
 
 
+def _text_overlap(a: str, b: str) -> float:
+    """字符二元组重叠率（0-1），用于粗略判断两个答案是否高度重复。"""
+    ba = {a[i:i + 2] for i in range(len(a) - 1)}
+    bb = {b[i:i + 2] for i in range(len(b) - 1)}
+    if not ba or not bb:
+        return 0.0
+    return len(ba & bb) / min(len(ba), len(bb))
+
+
 def _pick_answer(results: list[ProviderResult]) -> str | None:
-    """优先取问答型 Provider 的总结。"""
-    for res in results:
-        if res.answer:
-            return res.answer
-    return None
+    """优先取问答型 Provider 的总结；多个答案合并去重。
+
+    拆分场景下每个子查询（对象）各有一个 Provider 的 answer，只取第一个会
+    漏掉其余对象（实测只覆盖 Tavily）；这里合并所有非重复答案，覆盖全对象。
+    """
+    answers = [r.answer.strip() for r in results
+               if r.answer and r.answer.strip()]
+    if not answers:
+        return None
+    if len(answers) == 1:
+        return answers[0]
+    merged = [answers[0]]
+    for a in answers[1:]:
+        if any(_text_overlap(a, m) > 0.85 for m in merged):
+            continue  # 与已合并内容几乎相同 → 跳过（阈值宁高勿低，避免丢对象答案）
+        merged.append(a)
+    return "\n\n---\n\n".join(merged)
 
 
 def _fetch_missing_pages(evidences: list[Evidence], results: list[ProviderResult],
