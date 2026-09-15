@@ -152,3 +152,8 @@ class Defaults:
     MAX_ROUNDS = 4
     # InfoGap 模型化：S3/S4 档位、规则无缺口时，用小模型补判一次
     GAP_MODEL_ENABLED = True
+    # Trigger 灰区模型仲裁：规则分低于阈值但无明确负向时，用小模型判一次
+    # "该不该搜"（判要搜按 S1 档起步）。SEARCHBRAIN_TRIGGER_MODEL=0 关闭。
+    TRIGGER_MODEL_ENABLED = os.environ.get(
+        "SEARCHBRAIN_TRIGGER_MODEL", "1").strip().lower() not in (
+        "0", "false", "off", "no")

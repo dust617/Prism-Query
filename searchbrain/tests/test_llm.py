@@ -1,4 +1,4 @@
-"""统一小模型调用层测试：最便宜优先路由 + 失败兜底 + 未配置跳过。"""
+﻿"""统一小模型调用层测试：最便宜优先路由 + 失败兜底 + 未配置跳过。"""
 from __future__ import annotations
 
 import sys
@@ -24,7 +24,7 @@ class LLMRoutingTests(unittest.TestCase):
     def test_cheapest_candidate_tried_first(self) -> None:
         calls: list[str] = []
 
-        def fake_chat(url, key, model, system, prompt, max_tokens, temperature):
+        def fake_chat(url, key, model, system, prompt, max_tokens, temperature, timeout=None):
             calls.append(model)
             return "ok"
 
@@ -38,7 +38,7 @@ class LLMRoutingTests(unittest.TestCase):
     def test_fallback_through_pool_on_failure(self) -> None:
         calls: list[str] = []
 
-        def fake_chat(url, key, model, system, prompt, max_tokens, temperature):
+        def fake_chat(url, key, model, system, prompt, max_tokens, temperature, timeout=None):
             calls.append(model)
             return None if len(calls) < 3 else "ok"
 
@@ -57,7 +57,7 @@ class LLMRoutingTests(unittest.TestCase):
                 return "k"
             return None
 
-        def fake_chat(url, key, model, system, prompt, max_tokens, temperature):
+        def fake_chat(url, key, model, system, prompt, max_tokens, temperature, timeout=None):
             calls.append(model)
             return "ok"
 

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from abc import ABC, abstractmethod
 from typing import Optional
@@ -55,3 +56,113 @@ def get(name: str) -> Optional[SearchProvider]:
 
 def available() -> list[SearchProvider]:
     return list(_PROVIDERS.values())
+
+
+# ---------------------------------------------------------------------------
+# 失败判定 / 熔断 / 重试（并发与频繁调用下的健壮性层）
+# ---------------------------------------------------------------------------
+# 瞬时类错误：网络抖动、限流(429)、上游 5xx、超时、连接重置。这些值得重试。
+_TRANSIENT_MARKERS = (
+    "429", "503", "502", "504", "500", "timeout", "timed out",
+    "please retry", "too many requests", "rate limit", "connection reset",
+    "connection refused", "connection aborted", "econnreset", "eof",
+    "remote end", "temporarily", "temporarily unavailable",
+)
+# 认证/权限类错误：凭据失效，重试无意义，直接熔断更长。
+_AUTH_MARKERS = ("401", "403", "unauthorized", "forbidden", "invalid key",
+                 "invalid api key", "auth", "no key")
+
+# 连续失败多少次触发熔断
+BREAK_FAILS = 3
+# 瞬时错误熔断冷却（秒）
+BREAK_COOLDOWN = 90
+# 认证/权限错误熔断冷却（秒，凭据问题通常等用户修复，冷却更久）
+AUTH_COOLDOWN = 600
+
+# 熔断器：name -> {"fails": int, "until": float(epoch)}
+_BREAKER: dict[str, dict] = {}
+_BREAKER_LOCK = threading.Lock()
+
+
+def error_of(result: ProviderResult) -> str:
+    """取 ProviderResult 的错误信息；无错误返回空串。"""
+    meta = result.raw_metadata if isinstance(result.raw_metadata, dict) else {}
+    return meta.get("error") or ""
+
+
+def is_failure(result: ProviderResult) -> bool:
+    """是否失败结果（无 items 无 answer 且带 error）。"""
+    return bool(error_of(result)) and not result.items and not result.answer
+
+
+def is_transient(err: str) -> bool:
+    e = err.lower()
+    return any(m in e for m in _TRANSIENT_MARKERS)
+
+
+def _is_auth(err: str) -> bool:
+    e = err.lower()
+    return any(m in e for m in _AUTH_MARKERS)
+
+
+def _record_failure(name: str, err: str, open_now: bool = False,
+                    cooldown: float = BREAK_COOLDOWN) -> None:
+    with _BREAKER_LOCK:
+        d = _BREAKER.setdefault(name, {"fails": 0, "until": 0.0})
+        d["fails"] += 1
+        # 认证错误（或累计达到阈值）→ 打开熔断
+        if open_now or d["fails"] >= BREAK_FAILS:
+            d["until"] = time.time() + cooldown
+
+
+def _record_success(name: str) -> None:
+    with _BREAKER_LOCK:
+        d = _BREAKER.get(name)
+        if d:
+            d["fails"] = 0
+            d["until"] = 0.0
+
+
+def is_open(name: str) -> bool:
+    """该 Provider 是否处于熔断打开状态（本轮不应再选它）。"""
+    with _BREAKER_LOCK:
+        d = _BREAKER.get(name)
+        return bool(d) and d["until"] and time.time() < d["until"]
+
+
+def search_with_retry(provider: SearchProvider, request: SearchRequest,
+                      retries: int = 2) -> ProviderResult:
+    """调用 Provider 并做指数退避重试 + 熔断。
+
+    - 熔断打开 → 直接返回错误结果，不再发起无谓请求。
+    - 瞬时错误（429/5xx/超时/连接重置等）→ 退避重试（0.5s, 1s, ...）。
+    - 认证错误（401/403）→ 立即熔断（更久冷却），重试无意义。
+    - 连续达到 BREAK_FAILS 次失败 → 打开熔断，避免对限流源反复轰炸。
+    """
+    name = provider.name
+    if is_open(name):
+        return ProviderResult(provider=name, query=request.query,
+                              raw_metadata={"error": "circuit_open"})
+    result: ProviderResult | None = None
+    last_err = ""
+    for attempt in range(retries + 1):
+        result = provider.search(request)
+        err = error_of(result)
+        if not err:
+            _record_success(name)
+            return result
+        last_err = err
+        # 认证/权限错误：不重试，立即熔断（等待凭据修复）
+        if _is_auth(err):
+            _record_failure(name, err, open_now=True, cooldown=AUTH_COOLDOWN)
+            return result
+        # 非瞬时未知错误：轻微计失败，不重试（避免打无效请求）
+        if not is_transient(err):
+            _record_failure(name, err)
+            return result
+        # 瞬时错误：退避后重试
+        _record_failure(name, err)
+        if attempt < retries:
+            time.sleep(0.5 * (2 ** attempt))
+    return result or ProviderResult(provider=name, query=request.query,
+                                    raw_metadata={"error": last_err or "unknown"})

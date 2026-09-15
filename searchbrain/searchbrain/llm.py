@@ -37,7 +37,8 @@ _TIMEOUT = 30
 
 
 def _chat(url: str, key: str, model: str, system: str, prompt: str,
-          max_tokens: int, temperature: float) -> str | None:
+          max_tokens: int, temperature: float,
+          timeout: int | None = None) -> str | None:
     """调用一次 OpenAI 兼容 chat/completions；失败返回 None。"""
     body = {
         "model": model,
@@ -53,7 +54,7 @@ def _chat(url: str, key: str, model: str, system: str, prompt: str,
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {key}"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout or _TIMEOUT) as r:
             data = json.loads(r.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"]
     except Exception:
@@ -61,8 +62,11 @@ def _chat(url: str, key: str, model: str, system: str, prompt: str,
 
 
 def call(prompt: str, system: str = "", max_tokens: int = 600,
-         temperature: float = 0.2) -> str | None:
-    """按候选池顺序尝试最便宜可用模型；全部失败返回 None。"""
+         temperature: float = 0.2, timeout: int | None = None) -> str | None:
+    """按候选池顺序尝试最便宜可用模型；全部失败返回 None。
+
+    timeout：单次请求超时秒数；轻任务（如触发仲裁）可传小值避免灰区阻塞。
+    """
     for _name, url, key_env, model_env, model_default in _CANDIDATES:
         key = get_key(key_env)
         if not key:
@@ -70,7 +74,8 @@ def call(prompt: str, system: str = "", max_tokens: int = 600,
         model = get_key(model_env) or model_default
         if not model:
             continue  # 火山方舟接入点 ID 未配置，跳过
-        text = _chat(url, key, model, system, prompt, max_tokens, temperature)
+        text = _chat(url, key, model, system, prompt, max_tokens, temperature,
+                     timeout=timeout)
         if text:
             return text
     return None

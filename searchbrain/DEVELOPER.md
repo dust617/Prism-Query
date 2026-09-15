@@ -35,7 +35,8 @@
 ```
 searchbrain/
 ├── searchbrain/
-│   ├── trigger.py      # SearchNeedScore：该不该搜
+│   ├── trigger.py      # SearchNeedScore：该不该搜（规则层，8 维度打分）
+│   ├── trigger_model.py # Trigger 灰区模型仲裁（规则分低且无负向时问一次小模型）
 │   ├── depth.py        # SearchDepth + S0-S4 + Budget（初始+动态升级）
 │   ├── policy.py       # Source Policy：信什么类型来源
 │   ├── router.py       # Best-fit Router：选能力→选 Provider
@@ -43,7 +44,7 @@ searchbrain/
 │   ├── cache.py        # 搜索缓存（非时效问题短期复用，省 token）
 │   ├── http_server.py  # 零依赖 HTTP API（POST /search、GET /health）
 │   ├── orchestrator.py # 主控制器（只暴露 search()）
-│   ├── models.py       # 数据模型（Evidence/InfoGap/Budget/...）
+│   ├── models.py       # 数据模型（Evidence/InfoGap/...）
 │   └── providers/      # base + glm + perplexity + exa + firecrawl + deepseek
 ```
 
@@ -113,6 +114,21 @@ S3/S4 档位且规则找不到机械缺口时，会调用小模型（DeepSeek）
 - 规则 gap 找机械缺口（数量不足/来源单一）；模型 gap 找语义缺口（缺官方价格/一手资料）
 - 关闭：在 `config.py` 设 `Defaults.GAP_MODEL_ENABLED = False`
 - 失败/超时会静默回退到规则版，不中断主流程
+
+## Trigger 灰区模型化（可选、默认开）
+
+规则分低于阈值但无明确负向（penalty=0）时，用小模型仲裁一次"该不该搜"：
+判"要搜"按 need>=0.4 定深（AUTO 下即 S1，便宜先探一次）；判"不搜"/模型不可用
+→ 维持不搜。规则明确（强信号命中 / 负向 penalty）时不花模型调用。
+
+- 为什么：规则词表判不了语言灰区——"pnpm 和 npm 有什么区别"该搜（工具生态
+  迭代快），"TCP 和 UDP 有什么区别"不该搜（稳定知识），两者规则分相同，
+  只有语义判断能区分。仲裁提示词偏向"拿不准倾向搜"。
+- trigger.py v2 规则层已补：疑问句式(question) + 版本实体(specific) 维度、
+  发布类/体验类词表（出了没有/新特性/changelog/体验/有坑/稳不稳…）
+- 判决按 query 有界备忘（同题不重复仲裁）；trace.trigger_model 可观测
+  （arbitrated_search / model_no / unavailable）
+- 关闭：环境变量 `SEARCHBRAIN_TRIGGER_MODEL=0`（或 `Defaults.TRIGGER_MODEL_ENABLED`）
 
 ## 测试
 

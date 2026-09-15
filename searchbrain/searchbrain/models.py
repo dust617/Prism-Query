@@ -130,6 +130,7 @@ class SearchTrace:
     latency_ms: int = 0
     stop_reason: str = ""
     last_gap: Optional[dict] = None   # 最后一次信息缺口（可观测）
+    trigger_model: str = ""   # 灰区仲裁结果：arbitrated_search / model_no / unavailable
 
 
 @dataclass
@@ -177,6 +178,7 @@ class SearchResponse:
                 "cost": round(self.trace.estimated_cost, 5),
                 "latency_ms": self.trace.latency_ms,
                 "stop_reason": self.trace.stop_reason,
+                "trigger_model": self.trace.trigger_model,
             },
         }
 

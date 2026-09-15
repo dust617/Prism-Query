@@ -16,11 +16,12 @@ from .gap_model import detect_gap_with_model
 from .models import (Evidence, InfoGap, ProviderResult, SearchLevel,
                      SearchMode, SearchRequest, SearchResponse, SearchTrace,
                      SubQuery)
-from .providers.base import available, get
+from .providers.base import available, get, is_failure, search_with_retry
 from .providers.register import load_providers
 from .planner import plan
 from .router import choose, choose_capability
 from .trigger import compute_need_score
+from .trigger_model import arbitrate as _trigger_arbitrate
 from . import usage as _usage
 from . import cache as _cache
 
@@ -123,11 +124,26 @@ def search(request: SearchRequest | str,
     trace.need_score = need_eff
     trace.search_bias = bias
     if need_eff < Defaults.NEED_THRESHOLD:
-        trace.level = SearchLevel.S0.value
-        trace.searched = False
-        trace.stop_reason = "below_need_threshold"
-        return SearchResponse(query=request.query, results=[], trace=trace,
-                              confidence=0.0)
+        # Trigger 灰区模型仲裁：规则分低但无明确负向（penalty=0）→ 用小模型
+        # 判一次"该不该搜"。判"要搜"按 need>=0.4 定深（AUTO 下即 S1，便宜
+        # 先探一次）；模型不可用/判"不搜" → 维持不搜，行为与旧版一致。
+        if Defaults.TRIGGER_MODEL_ENABLED and not penalty:
+            verdict = _trigger_arbitrate(request.query)
+            if verdict is True:
+                trace.trigger_model = "arbitrated_search"
+                need_score = max(need_score, 0.4)
+                need_eff = min(1.0, need_score * bias)
+                trace.need_score = need_eff
+            elif verdict is False:
+                trace.trigger_model = "model_no"
+            else:
+                trace.trigger_model = "unavailable"
+        if need_eff < Defaults.NEED_THRESHOLD:
+            trace.level = SearchLevel.S0.value
+            trace.searched = False
+            trace.stop_reason = "below_need_threshold"
+            return SearchResponse(query=request.query, results=[], trace=trace,
+                                  confidence=0.0)
 
     # 2) Decision Plane —— Initial Depth：搜多深（初始预算，可动态升级）
     #    用“原始” need_score 定深：bias 提触发但不加深，深挖交给缺口升级。
@@ -184,12 +200,17 @@ def search(request: SearchRequest | str,
         if result is not None:
             trace.cache_hits += 1
         else:
-            result = provider.search(SearchRequest(
+            result = search_with_retry(provider, SearchRequest(
                 query=loop_query, mode=request.mode,
                 max_results=request.max_results,
                 provider_hint=request.provider_hint))
-            _cache.put(pname, loop_query, request.mode.value,
-                       request.max_results, result)
+            if not is_failure(result):
+                _cache.put(pname, loop_query, request.mode.value,
+                           request.max_results, result)
+        # 失败结果：不消耗预算/不污染结果/不缓存；交给下一个 Provider 兜底。
+        # used 已含 pname，下一轮 choose 会自动换源；候选耗尽时 choose 返回 None 停止。
+        if is_failure(result):
+            continue
         results.append(result)
         budget.consume(1, result.estimated_cost)
         trace.providers_used.append(pname)

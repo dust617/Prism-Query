@@ -18,10 +18,21 @@ mcp = FastMCP("SearchBrain")
 
 @mcp.tool()
 def search(query: str, mode: str = "auto", search_bias: float | None = None) -> dict:
-    """智能搜索。
+    """联网搜索：查证外部事实，返回 answer/evidence/sources/confidence。
 
-    根据问题自动判断是否需要联网、搜多深、用哪个搜索源，返回统一结果
-    （answer / evidence / sources / confidence / trace）。
+    何时调用（满足任一条就搜）：
+    - 答案依赖"现在的"状态：最新版本、价格、新闻、某项目近况、库存、榜单
+    - 具体事实你无法逐字确定：数字、日期、参数名、API 签名、star 数
+    - 用户会据你的回答做实际决策（购买、升级、选型、安全配置）
+    - 涉及你训练截止之后的事
+
+    何时不要调用：
+    - 语言语法、数学推导、通用概念解释——记忆稳定可靠
+    - 答案就在当前代码库/本地文件里（用本地搜索）
+    - 纯创作、观点、头脑风暴
+
+    拿不准时：搜。单次成本极低，凭印象给出错误的具体事实代价更高。
+    问题原样传入即可，是否联网、搜多深由内部 auto 模式判断。
 
     Args:
         query: 要搜索的问题。

@@ -34,3 +34,12 @@
 {"query": "比较 Tavily、Exa、Firecrawl 的优缺点", "expected_search": true}
 {"query": "Electron vs Tauri 哪个更适合桌面应用", "expected_search": true}
 {"query": "React 和 Vue 哪个适合新项目", "expected_search": true}
+{"query": "react 19 新特性有哪些", "expected_search": true}
+{"query": "Windows 12 出了没有", "expected_search": true}
+{"query": "playwright 1.49 changelog 内容", "expected_search": true}
+{"query": "Python 3.14 有什么新东西", "expected_search": true}
+{"query": "GLM-5.3-flash 实际体验怎么样", "expected_search": true}
+{"query": "tailwind v4 迁移有坑吗", "expected_search": true}
+{"query": "dsh 现在能稳定跑 claude 吗", "expected_search": true}
+{"query": "uv 发布 1.0 了吗", "expected_search": true}
+{"query": "计算 3.14 乘以 2", "expected_search": false}

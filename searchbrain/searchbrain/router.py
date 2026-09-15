@@ -18,7 +18,7 @@ import re
 
 from .models import SearchLevel, SearchRequest
 from .policy import classify_intent
-from .providers.base import available
+from .providers.base import available, is_open
 
 # Source Policy 的问题类型 → 需要的搜索能力
 _INTENT_CAP = {
@@ -57,12 +57,14 @@ def choose(query: str, used: set[str], level: SearchLevel,
     has_proper_en = bool(re.search(
         r"(?<![A-Za-z0-9])[A-Z][a-zA-Z0-9]{2,}(?![A-Za-z0-9])", query))
 
+    # 0) 过滤熔断中的 Provider（避免反复戳被限流/失效的源）
+    avail = [p for p in available() if not is_open(p.name)]
     # 1) 先找"最适合"的：支持所需能力的 Provider
-    candidates = [p for p in available()
+    candidates = [p for p in avail
                   if cap in p.capabilities and p.name not in used]
     # 2) 退化：没有专项能力时退到通用网页搜索
     if not candidates:
-        candidates = [p for p in available()
+        candidates = [p for p in avail
                       if "search_web" in p.capabilities and p.name not in used]
     if not candidates:
         return None
