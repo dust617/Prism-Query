@@ -60,7 +60,8 @@ def _model() -> str:
         or _DEFAULT_MODEL
 
 
-def decide(state: str, questions: dict) -> dict | None:
+def decide(state: str, questions: dict,
+           timeout: float | None = None) -> dict | None:
     """调用一次判定，返回 answers 字典；失败返回 None（调用方必须能兜底）。"""
     if not _enabled() or not state or not questions:
         return None
@@ -71,7 +72,8 @@ def decide(state: str, questions: dict) -> dict | None:
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {key}"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
+        with urllib.request.urlopen(
+                req, timeout=_TIMEOUT if timeout is None else timeout) as r:
             data = json.loads(r.read().decode())
     except Exception:
         return None
@@ -131,3 +133,36 @@ def score(state: str, instructions: str,
     top = max(1, len(criteria) - 1)
     probs = ans.get("probabilities") if isinstance(ans.get("probabilities"), dict) else {}
     return max(0.0, min(1.0, float(raw) / top)), probs
+
+
+def score_many(state: str,
+               spec: dict[str, tuple[str, list[str]]],
+               timeout: float | None = None) -> dict[str, float] | None:
+    """一次请求里评多个 score 题，返回 {题名: 归一化分数}。
+
+    Jev 一次请求可以并行评估多个问题，所以给 N 条证据打分只需一次往返
+    （这也是它比"每条证据调一次 LLM"便宜两个数量级的原因）。
+    """
+    if not spec:
+        return None
+    questions = {
+        name: {"type": "score", "instructions": ins, "criteria": crit}
+        for name, (ins, crit) in spec.items()
+        if ins and len(crit) >= 2
+    }
+    if not questions:
+        return None
+    answers = decide(state, questions, timeout=timeout)
+    if not answers:
+        return None
+    out: dict[str, float] = {}
+    for name, crit in ((n, c) for n, (_i, c) in spec.items()):
+        ans = answers.get(name)
+        if not isinstance(ans, dict):
+            continue
+        raw = ans.get("score")
+        if not isinstance(raw, (int, float)):
+            continue
+        top = max(1, len(crit) - 1)
+        out[name] = max(0.0, min(1.0, float(raw) / top))
+    return out or None

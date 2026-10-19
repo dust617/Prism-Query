@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import os
+
 from .config import Defaults, normalize_search_bias
 from .depth import Budget, compute_depth_score, decide_level
 from .evaluator import compute_confidence
@@ -24,6 +26,7 @@ from .trigger import compute_need_score
 from .trigger_model import arbitrate as _trigger_arbitrate
 from . import usage as _usage
 from . import cache as _cache
+from . import jev
 
 _loaded = False
 
@@ -99,6 +102,66 @@ def _rank_evidence(query: str, evidences: list[Evidence]) -> list[Evidence]:
         rel = e.relevance if e.relevance > 0 else lexical_relevance(query, e)
         return 0.6 * rel + 0.4 * e.authority
     return sorted(evidences, key=_key, reverse=True)
+
+
+# 证据重排刻度（Jev score 题）：从完全无关到高度相关。
+_RERANK_CRITERIA = ["完全无关", "略相关", "相关", "高度相关"]
+_RERANK_MAX_ITEMS = 8
+_RERANK_TIMEOUT_S = 8.0
+
+
+def _jev_rerank(query: str, evidences: list[Evidence],
+                level: SearchLevel) -> list[Evidence] | None:
+    """用 Jev 给证据打语义相关分并重排（仅深度档，一次请求评多条）。
+
+    词面重合 + 域名权威度的启发式读不懂语义：一条标题不含关键词但正面回答了
+    问题的结果会被排到后面。Jev 只对"这条结果和问题多相关"给一个校准分数。
+
+    约束：
+    - 只在 S3/S4 深度档启用（浅层档 0.4s 出结果，不该为排个序多花一次往返）；
+    - 证据少于 3 条不排（本来就没有顺序问题）；
+    - 任何失败返回 None，调用方沿用原排序。
+    """
+    if level not in (SearchLevel.S3, SearchLevel.S4):
+        return None
+    if len(evidences) < 3:
+        return None
+    if os.environ.get("SEARCHBRAIN_JEV_RERANK", "1").strip().lower() in (
+            "0", "false", "off", "no"):
+        return None
+    if not jev.available():
+        return None
+
+    top = evidences[:_RERANK_MAX_ITEMS]
+    spec: dict[str, tuple[str, list[str]]] = {}
+    for idx, ev in enumerate(top):
+        snippet = (ev.snippet or "")[:200]
+        spec[f"e{idx}"] = (
+            "这条网页结果对回答用户问题有多相关？\n"
+            f"标题：{(ev.title or '')[:80]}\n摘要：{snippet}",
+            _RERANK_CRITERIA,
+        )
+    try:
+        scores = jev.score_many(f"用户问题：{query}", spec,
+                                timeout=_RERANK_TIMEOUT_S)
+    except Exception:
+        return None
+    if not scores:
+        return None
+
+    # 融合：词面/权威度启发式占 0.4，Jev 语义分占 0.6。
+    def _blended(ev: Evidence, idx: int) -> float:
+        rel = ev.relevance if ev.relevance > 0 else lexical_relevance(query, ev)
+        base = 0.6 * rel + 0.4 * ev.authority
+        jev_score = scores.get(f"e{idx}")
+        if jev_score is None:
+            return base
+        return 0.4 * base + 0.6 * jev_score
+
+    ranked = sorted(enumerate(top), key=lambda p: _blended(p[1], p[0]),
+                    reverse=True)
+    ordered = [ev for _i, ev in ranked] + evidences[_RERANK_MAX_ITEMS:]
+    return ordered
 
 
 def search(request: SearchRequest | str,
@@ -263,6 +326,10 @@ def search(request: SearchRequest | str,
         trace.last_gap = last_gap.to_dict()
 
     evidences = _rank_evidence(request.query, evidences)
+    # 深度档可选用 Jev 做语义重排（失败/未启用时保持上面的排序）
+    reranked = _jev_rerank(request.query, evidences, level)
+    if reranked is not None:
+        evidences = reranked
     trace.searched = True
     trace.latency_ms = sum(r.latency_ms for r in results)
     if not trace.stop_reason:
