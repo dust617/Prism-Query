@@ -13,8 +13,17 @@ from searchbrain.trigger_model import arbitrate
 
 
 class ArbitrateTests(unittest.TestCase):
+    """这些用例测的是 **chat 模型回退路径**。
+
+    arbitrate() 现在优先用 Jev（见 test_jev.py）；这里显式把 Jev 关掉，
+    确保用例只校验 LLM 解析逻辑，也不会因为本机有 OpenRouter key 而访问网络。
+    """
+
     def setUp(self) -> None:
         trigger_model._MEMO.clear()
+        patcher = patch.object(trigger_model.jev, "available", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_verdict_true(self) -> None:
         with patch.object(trigger_model.llm, "call",

@@ -67,6 +67,39 @@ def get_key(name: str) -> str | None:
     return os.environ.get(name) or None
 
 
+def _jwt_expired(token: str) -> bool:
+    """判断 JWT 是否已过期（无需网络请求）；非 JWT/无 exp 一律视为未过期。"""
+    import base64 as _b64
+    import json as _json
+    import time as _time
+
+    if token.count(".") != 2:
+        return False
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        payload = _json.loads(_b64.urlsafe_b64decode(part))
+    except Exception:
+        return False
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)):
+        return False
+    return _time.time() >= exp
+
+
+def openai_auth_usable() -> bool:
+    """OpenAI 凭据是否值得注册为搜索源。
+
+    失效的登录态（JWT 已过期）不再注册：否则每轮路由都会先试一次、
+    必然 401，白占一个搜索名额并浪费一次往返（实测 422ms 后失败）。
+    """
+    auth = resolve_openai_auth()
+    if not auth:
+        return False
+    secret, kind = auth
+    return not _jwt_expired(secret)
+
+
 def resolve_openai_auth() -> tuple[str, str] | None:
     """解析 OpenAI 搜索凭据，返回 (secret, kind)。kind ∈ {"codex", "key"}。
 
@@ -142,10 +175,12 @@ def normalize_search_bias(value: float | None, default: float = 1.2) -> float:
 class Defaults:
     # Search Trigger：超过阈值才搜索（SEARCHBRAIN_NEED_THRESHOLD 可覆盖）。
     NEED_THRESHOLD = _env_float("SEARCHBRAIN_NEED_THRESHOLD", 0.35, 0.0, 1.0)
-    # 搜索倾向系数：1.0 = 原样；默认 1.20 会把当前离散评分中的
-    # 0.30 临界题提升到 0.36，越过 0.35 阈值，但不提高初始搜索深度。
+    # 搜索倾向系数：1.0 = 原样；默认 1.50 让"边界题"更容易落到搜索侧——
+    # 用户侧额度普遍用不完，漏搜（答案过期/片面）的代价高于多搜一次。
+    # 1.20 时 0.30 临界题只升到 0.36，刚好越线；1.50 时升到 0.45，
+    # 灰区更多交给规则直接放行，只有明确负向信号才不搜。
     # 环境变量 SEARCHBRAIN_SEARCH_BIAS 可覆盖，安全范围 0.5–3.0。
-    SEARCH_BIAS = _env_float("SEARCHBRAIN_SEARCH_BIAS", 1.20, 0.5, 3.0)
+    SEARCH_BIAS = _env_float("SEARCHBRAIN_SEARCH_BIAS", 1.50, 0.5, 3.0)
     # 单次搜索成本上限（美元），超过则强制停止
     MAX_COST = 0.20
     MAX_QUERIES = 12

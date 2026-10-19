@@ -20,6 +20,10 @@ class PerplexityProvider(SearchProvider):
     name = "perplexity"
     capabilities = {"search_web", "research", "answer_with_citations", "global", "cheap"}
     cost_level = "low"
+    billing = "per_search"      # 按 token
+    latency_class = "medium"    # 实测 4.2s
+    # 只解析 answer 文本，未解析 citations → 拿不到证据层 URL。
+    evidence_mode = "answer_only"
 
     def __init__(self, model: str | None = None):
         self._model = model or _DEFAULT_MODEL

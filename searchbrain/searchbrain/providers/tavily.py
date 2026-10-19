@@ -19,6 +19,8 @@ class TavilyProvider(SearchProvider):
     name = "tavily"
     capabilities = {"search_web", "answer_with_citations", "global", "cheap"}
     cost_level = "low"
+    billing = "quota"           # 1000 credits/月
+    latency_class = "medium"    # 实测 4.2~4.9s
 
     def __init__(self):
         self._key = get_key("TAVILY_API_KEY")

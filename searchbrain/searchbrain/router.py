@@ -36,6 +36,44 @@ _ZH = re.compile(r"[\u4e00-\u9fff]")
 # 成本档加分（同等能力下便宜优先）
 _COST_BONUS = {"low": 2, "medium": 1, "high": 0}
 
+# 延迟档惩罚（按实测中位延迟分级，2026-10-19 全渠道审计）。
+# 关键约束：模型型联网搜索（豆包实测 13.8s、火山 DeepSeek 9s）在浅层档位
+# 会直接吃掉整个预算/触发超时，只能在 S3/S4 深度档作为补充参与。
+_LATENCY_PENALTY = {"fast": 1, "medium": 0, "slow": -6}
+# S3/S4 深度档放宽慢源降权（深度研究可以等），但仍保留一档惩罚：
+# 13.8s 的豆包不该排在 1~2s 的额度源前面。
+_LATENCY_PENALTY_DEEP = {"fast": 1, "medium": 0, "slow": -2}
+# S3/S4 深度档节点。
+_DEEP_NODES = {"S3", "S4"}
+
+# 计费形态偏好：额度型（月度/每日额度、免 key 免费）额度不用也会过期/浪费，
+# 按次型每次都是真实现金支出。因此：
+#   首轮挑选：额度型 +3，让"用不完的额度"先被消耗；质量分仍然主导。
+#   多源补搜（已经搜过一轮）：额度型 +5、按次型 -4，把补搜名额让给额度型，
+#   避免每轮又点一遍按次计费源。
+_BILLING_BONUS_FIRST = {"free": 3, "quota": 3, "per_search": 0}
+_BILLING_BONUS_FOLLOWUP = {"free": 5, "quota": 5, "per_search": -4}
+
+# 真实质量抽样后的场景适配分。这里只表达“谁更适合先查”，不把免费额度
+# 当成永久零成本：官方/价格题优先能稳定命中官方域名的 raw-search Provider；
+# 中文综合/深度题仍由火山模型搜索负责。未列出的 Provider 不加分。
+# 2026-10-19 全渠道复测：deepseek_search（官方 /v1/tools/search）在中英文
+# 官方题上均 390~410ms 命中官方域并自带长摘要，是当前首选。
+_INTENT_PROVIDER_BONUS = {
+    "official": {
+        "deepseek_search": 12,
+        "exa": 10,
+        "firecrawl": 7,
+        "anysearch": 6,
+        "deepseek_volc": 2,
+        "tavily": 1,
+    },
+    "technical": {"exa": 7, "deepseek_search": 6, "firecrawl": 5,
+                  "anysearch": 3},
+    "news": {"deepseek_search": 6, "exa": 3, "anysearch": 2},
+    "general": {"deepseek_search": 5},
+}
+
 
 def choose_capability(query: str) -> str:
     """根据问题类型决定需要什么搜索能力。"""
@@ -49,7 +87,8 @@ def choose(query: str, used: set[str], level: SearchLevel,
 
     返回 None 表示没有可用候选（应该停止）。
     """
-    cap = choose_capability(query)
+    intent = classify_intent(query)
+    cap = _INTENT_CAP.get(intent, "search_web")
     is_zh = bool(_ZH.search(query))
     # 混语言 query（英文产品名 + 中文话题，如 "Exa 优缺点"）：
     # 需要能同时处理中英文的源（zh+global 双语），纯中文关键词源效果差。
@@ -95,6 +134,24 @@ def choose(query: str, used: set[str], level: SearchLevel,
         #    发现价值缺口再升级。语言匹配(+4)仍优先，不会被免费反压。
         if "free" in p.capabilities:
             s += 2
+        # 延迟档：浅层档位（S1/S2）重罚慢源，避免一次 70s+ 超时拖垮整轮；
+        # 深度档（S3/S4）减轻但仍保留降权，慢源排在快源之后参与。
+        lc = getattr(p, "latency_class", "medium")
+        if level.value in _DEEP_NODES:
+            s += _LATENCY_PENALTY_DEEP.get(lc, 0)
+        else:
+            s += _LATENCY_PENALTY.get(lc, 0)
+        # 计费形态：首轮让额度型先消耗（用不完也是浪费），多源补搜阶段把
+        # 名额从按次计费源让给额度型；两者都不影响"质量分"的主导地位。
+        bill = getattr(p, "billing", "quota")
+        s += (_BILLING_BONUS_FOLLOWUP if used else _BILLING_BONUS_FIRST).get(bill, 0)
+        # 证据形态：需要引用时，只给答案、拿不到 URL 的源降权
+        # （无法进证据层，也做不了多源交叉验证）。
+        if request.require_citations and \
+                getattr(p, "evidence_mode", "urls") == "answer_only":
+            s -= 4
+        # 场景质量：官方价格/政策与技术资料优先实测命中官方域更稳定的源。
+        s += _INTENT_PROVIDER_BONUS.get(intent, {}).get(p.name, 0)
         # 用户手动指定
         if request.provider_hint and p.name == request.provider_hint:
             s += 10

@@ -81,6 +81,7 @@ class OpenAIProvider(SearchProvider):
     capabilities = {"search_web", "research", "answer_with_citations",
                     "global", "free", "cheap"}  # 订阅内不计费 → free
     cost_level = "low"
+    billing = "free"            # 订阅内不计费
 
     def __init__(self):
         self._secret, self._kind = resolve_openai_auth() or (None, "codex")

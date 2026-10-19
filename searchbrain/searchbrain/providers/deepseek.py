@@ -19,6 +19,11 @@ class DeepSeekProvider(SearchProvider):
     name = "deepseek"
     capabilities = {"search_web", "research", "answer_with_citations"}
     cost_level = "low"
+    billing = "per_search"      # 按 token
+    latency_class = "medium"    # 实测 4.5s
+    # 本适配器只解析 answer 文本，不产出 URL（无 citations），
+    # 需要引用/交叉验证时不应作为主证据源。
+    evidence_mode = "answer_only"
 
     def __init__(self):
         self._key = get_key("DEEPSEEK_API_KEY")

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
 
 from ..config import get_key
@@ -20,10 +21,15 @@ class GLMProvider(SearchProvider):
     name = "glm"
     capabilities = {"search_web", "research", "zh", "cheap"}
     cost_level = "low"
-    _engine = "search_pro"  # 默认较高质量中文引擎
+    billing = "per_search"      # search_std ¥0.01/次
+    latency_class = "fast"      # 实测 0.8~1.7s（下限档）
+    # GLM 每次搜索都可能扣费；默认走较低成本的标准引擎。
+    # 需要专业引擎时由环境变量或构造参数显式升级，避免自动路由隐式提高单次价格。
+    _engine = "search_std"
 
     def __init__(self, engine: str | None = None):
-        self._engine = engine or self._engine
+        configured = os.environ.get("SEARCHBRAIN_GLM_ENGINE", "").strip()
+        self._engine = engine or configured or self._engine
         self._key = get_key("ZHIPU_API_KEY")
 
     def search(self, request: SearchRequest) -> ProviderResult:

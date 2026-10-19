@@ -20,6 +20,8 @@ class FirecrawlProvider(SearchProvider):
     name = "firecrawl"
     capabilities = {"fetch_url", "extract_page", "crawl_site", "search_web", "global"}
     cost_level = "medium"
+    billing = "quota"           # credits 套餐
+    latency_class = "medium"    # 实测 1.8~2.6s
 
     def __init__(self):
         self._key = get_key("FIRECRAWL_API_KEY")

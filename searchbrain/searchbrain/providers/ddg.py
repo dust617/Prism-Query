@@ -38,6 +38,8 @@ class DuckDuckGoProvider(SearchProvider):
     name = "ddg"
     capabilities = {"search_web", "free", "cheap"}   # 免费、英文向
     cost_level = "low"
+    billing = "free"            # 免 key 全免费
+    latency_class = "fast"      # 实测 1.3~1.4s
 
     def search(self, request: SearchRequest) -> ProviderResult:
         data = urllib.parse.urlencode({"q": request.query}).encode()

@@ -196,7 +196,17 @@ def fetch_web(url: str, max_chars: int = 2000) -> tuple[str, str]:
                 return text, "local"
         except Exception:
             pass
-    # 本地失败/太短 → Firecrawl（有 key）
+    # 本地失败/太短 → DeepSeek Fetch（同 Key，成功才计费，远端渲染优先）
+    key = get_key("DEEPSEEK_API_KEY")
+    if key:
+        try:
+            from .deepseek_search import fetch_markdown  # 延迟避免循环导入
+            _t, body = fetch_markdown(url, max_chars)
+            if len(body) > 100:
+                return body, "deepseek_fetch"
+        except Exception:
+            pass
+    # 仍失败 → Firecrawl（有 key）
     key = get_key("FIRECRAWL_API_KEY")
     if key:
         try:

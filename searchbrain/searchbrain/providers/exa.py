@@ -26,11 +26,15 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 class ExaProvider(SearchProvider):
     name = "exa"
-    capabilities = {"search_web", "fetch_url", "research", "answer_with_citations", "global"}
+    capabilities = {"search_web", "search_code", "fetch_url", "research",
+                    "answer_with_citations", "global"}
     cost_level = "medium"
+    latency_class = "medium"    # 实测 1.6~1.9s
 
     def __init__(self):
         self._key = get_key("EXA_API_KEY")
+        # 有 key 走官方按次计费（$7/1k）；无 key 走托管 MCP 免费额度。
+        self.billing = "per_search" if self._key else "free"
 
     def search(self, request: SearchRequest) -> ProviderResult:
         if not self._key:

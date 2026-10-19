@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
 
 from ..config import get_key
@@ -14,6 +15,15 @@ from ..models import ProviderResult, SearchItem, SearchRequest
 from .base import SearchProvider
 
 _URL = "https://ark.cn-beijing.volces.com/api/v3/responses"
+
+
+def _estimate_rate() -> float:
+    """混合 token 费率（美元/1M token），仅用于成本量级估算，可用环境变量覆盖。"""
+    try:
+        v = float(os.environ.get("ARK_COST_PER_MTOK_USD", "1.0"))
+        return v if v > 0 else 1.0
+    except ValueError:
+        return 1.0
 
 
 class VolcProvider(SearchProvider):
@@ -32,6 +42,10 @@ class VolcProvider(SearchProvider):
         self.capabilities = capabilities or {
             "search_web", "research", "answer_with_citations", "zh", "global"}
         self.cost_level = cost_level
+        # 方舟模型 token 有每日免费量 → 额度型（额度内零边际成本）。
+        self.billing = "quota"
+        # 模型型联网搜索实测 9~16s，属慢源：浅层档位降权，只作深度补充。
+        self.latency_class = "slow"
         self._key = get_key("ARK_API_KEY")
         self._model = get_key(model_env) or ""
 
@@ -44,12 +58,25 @@ class VolcProvider(SearchProvider):
             "input": request.query,
             "tools": [{"type": "web_search"}],
         }
+        # 方舟推荐位模型（doubao-seed-2-1-*、deepseek-v4-1-*）都带"深度思考"能力，
+        # 默认调用即开启思考：实测额外产生 200~380 reasoning tokens，多耗 4~12 秒，
+        # 且可能一轮并发发多个关键词搜索（每个关键词各计一次联网插件费用）。
+        # 搜索总结不需要长推理，默认收敛到 minimal；确需深度推理时设
+        # ARK_SEARCH_REASONING=default（或具体档位）恢复默认。
+        effort = os.environ.get("ARK_SEARCH_REASONING", "minimal").strip() or "minimal"
+        if effort.lower() not in ("off", "none", "0", "false"):
+            body["reasoning"] = {"effort": effort}
         req = urllib.request.Request(
             _URL, data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {self._key}"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            # 模型型联网搜索的长超时会阻塞路由并诱发上层重复调用。
+            # 2026-10-19 复测：关掉深度思考（reasoning.effort=minimal）后
+            # doubao-seed-2-1-pro/260915 约 13.8s、deepseek-v4-1-flash 约 9s
+            # （未关思考时分别是 24~75s / 9.3s）。30s 给到约 2 倍余量，
+            # 超时即交下一 Provider 兜底，不再让一次调用吃掉整个搜索预算。
+            with urllib.request.urlopen(req, timeout=30) as r:
                 data = json.loads(r.read().decode())
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
@@ -86,9 +113,13 @@ class VolcProvider(SearchProvider):
         text = "\n".join(text_parts).strip()
         usage = data.get("usage", {})
         tokens = usage.get("total_tokens", 0)
+        # 成本按实际 token 估算（关掉深度思考后 token 明显下降，硬编码会虚高）。
+        # 混合费率可覆盖：默认 $1/1M token ≈ ¥7/1M，属量级估算，不是账单。
+        rate = _estimate_rate()
+        cost = round(tokens / 1_000_000 * rate, 6) if tokens else 0.005
         return ProviderResult(provider=self.name, query=request.query,
                               items=items[:request.max_results],
                               answer=text or None,
                               raw_metadata={"searched": searched,
                                             "tokens": tokens},
-                              estimated_cost=0.005)
+                              estimated_cost=cost)

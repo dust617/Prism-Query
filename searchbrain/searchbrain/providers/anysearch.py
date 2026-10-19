@@ -21,6 +21,8 @@ class AnySearchProvider(SearchProvider):
     name = "anysearch"
     capabilities = {"search_web", "global", "cheap"}
     cost_level = "low"
+    billing = "quota"           # 约 1000 次/天
+    latency_class = "medium"    # 实测 3.3~5.0s
 
     def __init__(self):
         self._key = get_key("ANYSEARCH_API_KEY")

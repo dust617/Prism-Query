@@ -1,13 +1,14 @@
 """Provider 统一注册：有 key 的注册收费源；免 key 源（Exa MCP/DDG）始终注册；OpenAI 凭据可解析才注册。"""
 from __future__ import annotations
 
-from ..config import get_key, resolve_openai_auth
+from ..config import get_key, openai_auth_usable, resolve_openai_auth
 from .base import register
 from .glm import GLMProvider
 from .exa import ExaProvider
 from .perplexity import PerplexityProvider
 from .firecrawl import FirecrawlProvider
 from .deepseek import DeepSeekProvider
+from .deepseek_search import DeepSeekSearchProvider
 from .tavily import TavilyProvider
 from .anysearch import AnySearchProvider
 from .doubao import VolcProvider
@@ -27,6 +28,8 @@ def load_providers() -> None:
         register(FirecrawlProvider())
     if get_key("DEEPSEEK_API_KEY"):
         register(DeepSeekProvider())
+        # 官方结构化搜索（/v1/tools/search，SERP 进证据层；同 Key，成功才计费）
+        register(DeepSeekSearchProvider())
     if get_key("TAVILY_API_KEY"):
         register(TavilyProvider())
     if get_key("ANYSEARCH_API_KEY"):
@@ -45,6 +48,7 @@ def load_providers() -> None:
                               "zh", "global", "cheap", "free"}, cost_level="low"))
     # DuckDuckGo：keyless 免费英文兜底（始终可用）
     register(DuckDuckGoProvider())
-    # OpenAI：本机已登录 OpenAI 会话或 API Key，可解析才注册
-    if resolve_openai_auth():
+    # OpenAI：本机已登录 OpenAI 会话或 API Key。
+    # 过期登录态直接不注册（否则每次路由都白试一次 401）。
+    if openai_auth_usable():
         register(OpenAIProvider())

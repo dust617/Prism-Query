@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 
+from . import jev
 from . import llm
 
 _SYSTEM = (
@@ -35,6 +37,29 @@ _SYSTEM = (
 )
 
 _PROMPT_TAIL = '\n只输出 JSON：{"search": true/false, "reason": "一句话"}'
+
+# Jev 版仲裁只需要一句话的是非题（它不生成解释，只回概率）。
+_JEV_INSTRUCTIONS = (
+    "要可靠回答这个问题，是否需要联网获取模型外部的实时信息？"
+    "需要=成立。以下情况算需要：时效信息（最新版本/价格/新闻/当前状态）、"
+    "具体外部事实（数字/日期/参数/发布情况/star数）、真实体验或口碑、"
+    "具体产品/工具/库/框架/服务/公司/项目之间的比较或选型、"
+    "任何答案依赖外部世界当前状态的问题。"
+    "以下不算：纯数学推导、语言语法与翻译、教科书级稳定概念"
+    "（什么是递归/TCP与UDP的区别）、纯创作写作、对用户本地内容的总结改写。"
+)
+
+# Jev 概率落在该区间时不硬判，交给 chat 模型复核（见 _arbitrate_with_jev）。
+# SEARCHBRAIN_JEV_LOW / SEARCHBRAIN_JEV_HIGH 可覆盖。
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+_JEV_LOW = _env_float("SEARCHBRAIN_JEV_LOW", 0.20)
+_JEV_HIGH = _env_float("SEARCHBRAIN_JEV_HIGH", 0.80)
 
 # 判决备忘：同一 query 不重复仲裁（MCP 进程常驻，重题常见）
 _MEMO: dict[str, bool] = {}
@@ -57,18 +82,45 @@ def _parse_verdict(text: str) -> bool | None:
 
 
 def arbitrate(query: str) -> bool | None:
-    """灰区仲裁：返回 True/False 判决；模型不可用或输出不可解析返回 None。"""
+    """灰区仲裁：返回 True/False 判决；模型不可用或输出不可解析返回 None。
+
+    优先用 Jev 决策模型（不问文本、只要一个校准概率，单次约 $0.00001，
+    比 chat 模型便宜两个数量级）；Jev 不可用再回退到原来的 chat 模型仲裁。
+    """
     key = (query or "").strip()
     if not key:
         return None
     if key in _MEMO:
         return _MEMO[key]
-    text = llm.call(f"用户问题: {key}\n{_PROMPT_TAIL}",
-                    system=_SYSTEM, max_tokens=120, temperature=0.0,
-                    timeout=10)
-    verdict = _parse_verdict(text or "")
+    verdict = _arbitrate_with_jev(key)
+    if verdict is None:
+        text = llm.call(f"用户问题: {key}\n{_PROMPT_TAIL}",
+                        system=_SYSTEM, max_tokens=120, temperature=0.0,
+                        timeout=10)
+        verdict = _parse_verdict(text or "")
     if verdict is not None:
         if len(_MEMO) >= _MEMO_MAX:
             _MEMO.clear()
         _MEMO[key] = verdict
     return verdict
+
+
+def _arbitrate_with_jev(query: str) -> bool | None:
+    """用 Jev 判"要不要搜"；不可用/失败/拿不准时返回 None 交给 chat 模型。
+
+    Jev 回的是校准概率，落在 [_JEV_LOW, _JEV_HIGH] 的"拿不准带"时不硬判，
+    交给 chat 模型复核——实测 `pnpm vs npm 有什么区别` 这类"工具生态随版本
+    变化"的语义边界，Jev 给 0.27（倾向不搜），而 chat 模型能给对。
+    绝大多数题（实测 0.02~0.04 或 0.91~0.96）都在带外，只花 Jev 的一次调用。
+    """
+    try:
+        if not jev.available():
+            return None
+        prob = jev.noul(query, _JEV_INSTRUCTIONS)
+    except Exception:
+        return None
+    if prob is None:
+        return None
+    if _JEV_LOW <= prob <= _JEV_HIGH:
+        return None
+    return prob >= 0.5

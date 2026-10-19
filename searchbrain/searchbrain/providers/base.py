@@ -27,6 +27,22 @@ class SearchProvider(ABC):
     capabilities: set[str] = set()
     # 成本档：low / medium / high
     cost_level: str = "medium"
+    # 延迟档（实测中位延迟）：fast <1s / medium 1-6s / slow >10s。
+    # 慢源（模型型联网搜索）在浅层档位会被降权，只在 S3/S4 深度档参与，
+    # 避免一次 70s+ 的超时把整个搜索拖垮。
+    latency_class: str = "medium"
+    # 证据产出形态：
+    #   "urls"        返回可进证据层的 URL 列表（默认）
+    #   "answer_only" 只返回答案文本、拿不到 URL（无法做引用/交叉验证）
+    evidence_mode: str = "urls"
+    # 计费形态（决定"额度不用白不用"的偏好）：
+    #   "free"       完全免费（免 key 源）
+    #   "quota"      有月度/每日额度或套餐，额度内零边际成本（用掉不额外花钱）
+    #   "per_search" 按次/按量计费，每次都是真实现金支出
+    billing: str = "quota"
+    # 搜索 API 通常没有幂等键：超时后盲目重发可能重复扣次/扣费。
+    # 只有明确保证幂等的 Provider 才可将它设为 True。
+    retry_safe: bool = False
 
     @abstractmethod
     def search(self, request: SearchRequest) -> ProviderResult:
@@ -135,11 +151,15 @@ def search_with_retry(provider: SearchProvider, request: SearchRequest,
     """调用 Provider 并做指数退避重试 + 熔断。
 
     - 熔断打开 → 直接返回错误结果，不再发起无谓请求。
-    - 瞬时错误（429/5xx/超时/连接重置等）→ 退避重试（0.5s, 1s, ...）。
+    - 瞬时错误（429/5xx/超时/连接重置等）仅在 Provider 明确 `retry_safe` 时退避重试。
     - 认证错误（401/403）→ 立即熔断（更久冷却），重试无意义。
     - 连续达到 BREAK_FAILS 次失败 → 打开熔断，避免对限流源反复轰炸。
     """
     name = provider.name
+    # 非幂等搜索在服务端已接受、客户端却超时的场景下可能已消耗额度；
+    # 不将同一请求自动重发。调用方可显式提交一条新请求。
+    if not provider.retry_safe:
+        retries = 0
     if is_open(name):
         return ProviderResult(provider=name, query=request.query,
                               raw_metadata={"error": "circuit_open"})
