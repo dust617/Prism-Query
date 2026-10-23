@@ -19,8 +19,12 @@ _DEFAULT_MODEL = "perplexity/sonar"  # 轻量均衡
 class PerplexityProvider(SearchProvider):
     name = "perplexity"
     capabilities = {"search_web", "research", "answer_with_citations", "global", "cheap"}
-    cost_level = "low"
-    billing = "per_search"      # 按 token
+    # 2026-10-24 用户口径：走 OpenRouter 这条渠道（香港中转）是按 token 现金结算，
+    # 是"真花钱"的那一类；额度型源（anysearch/tavily/firecrawl/ddg/方舟免费 token）
+    # 都在已付款额度内，边际成本≈0。因此这里不写 low，记 high：
+    # 成本分降为 0，同分时也让额度型排在前面，只在别的源都用尽时才出场。
+    cost_level = "high"
+    billing = "per_search"      # 按 token，现金
     latency_class = "medium"    # 实测 4.2s
     # 只解析 answer 文本，未解析 citations → 拿不到证据层 URL。
     evidence_mode = "answer_only"

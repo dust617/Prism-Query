@@ -69,7 +69,13 @@ _LATENCY_PRIORITY = os.environ.get(
     "SEARCHBRAIN_LATENCY_PRIORITY", "1").strip().lower() not in (
         "0", "false", "off", "no")
 _SPEED_BONUS = {"fast": 3, "medium": 1, "slow": -5}
-_BILLING_BONUS_FOLLOWUP_SPEED = {"free": 1, "quota": 2, "per_search": 0}
+# 补搜阶段的计费差异：额度型/免费型都是"用掉已付的钱"，按次型是真金白银。
+# 用户口径（2026-10-24）：额度型不贵，按次计费要花现金。但差价只有 ¥0.001~0.01，
+# 所以只给 -1 的小罚：3s(免费) 和 3.2s(¥0.01) 之间选免费；12s(免费) 和 3s(¥0.01)
+# 之间买速度——这正由上面的 slow -5 决定。
+_BILLING_BONUS_FOLLOWUP_SPEED = {"free": 1, "quota": 1, "per_search": -1}
+# 计费形态的兜底排序（同分同成本档时用）：额度/免费 > 按次现金。
+_BILLING_RANK = {"free": 2, "quota": 1, "per_search": 0}
 
 # 真实质量抽样后的场景适配分。这里只表达“谁更适合先查”，不把免费额度
 # 当成永久零成本：官方/价格题优先能稳定命中官方域名的 raw-search Provider；
@@ -82,8 +88,9 @@ _INTENT_PROVIDER_BONUS = {
         "exa": 10,
         "firecrawl": 7,
         "anysearch": 6,
-        "deepseek_volc": 2,
         "tavily": 1,
+        # 2026-10-24 去掉 deepseek_volc 的 +2：官方题首源已是 deepseek_search(+12)，
+        # 这 2 分只会让 12s 的模型源抢走"第二源"，把速度换成了没人要的分。
     },
     "technical": {"exa": 7, "deepseek_search": 6, "firecrawl": 5,
                   "anysearch": 3},
@@ -108,7 +115,10 @@ def score_candidate(provider, *, intent: str, cap: str, is_zh: bool,
     """
     p = provider
     s = 0.0
-    # 语言匹配（最优先）：中文→zh 源；非中文→global 源（zh 源不并列）
+    # 语言匹配（最优先）：中文→zh 源；非中文→global 源（zh 源不并列）。
+    # 注意：不要给"缺语言能力"硬扣分——firecrawl/anysearch/tavily 这类标 global
+    # 的源实测照样能出中文结果（tag 表示引擎侧重，不是能力边界），一扣就把
+    # 中文题全推回 12s 的模型型源，速度立刻崩（2026-10-24 试过，已回退）。
     if is_zh:
         if "zh" in p.capabilities:
             s += 4
@@ -189,15 +199,16 @@ def choose(query: str, used: set[str], level: SearchLevel,
         return None
 
     # 3) Best-fit + Cost/Speed-aware 打分。
-    # 并列时按成本档再分一次（便宜的先上），仍并列才让先注册的胜出——
-    # 2026-10-24：原来纯靠注册顺序破并列，导致最贵的 exa($0.007/次)
-    # 在 11 分并列里压过便宜一档的 firecrawl/anysearch。
+    # 并列时依次看：成本档（便宜的先上）→ 计费形态（额度/免费优于按次现金）
+    # → 最后才让先注册的胜出。2026-10-24：原来纯靠注册顺序破并列，
+    # 导致最贵的现金渠道（exa $0.007、perplexity 走 OpenRouter）压过额度源。
     best, best_key = None, None
     for p in candidates:
         s = score_candidate(p, intent=intent, cap=cap, is_zh=is_zh,
                             has_proper_en=has_proper_en, level=level,
                             used=used, request=request)
-        key = (s, _COST_BONUS.get(p.cost_level, 1))
+        key = (s, _COST_BONUS.get(p.cost_level, 1),
+               _BILLING_RANK.get(getattr(p, "billing", "quota"), 1))
         if best_key is None or key > best_key:
             best_key, best = key, p.name
     return best
