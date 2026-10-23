@@ -26,6 +26,21 @@ def _estimate_rate() -> float:
         return 1.0
 
 
+def _search_timeout() -> float:
+    """单次联网搜索等待上限（秒），环境变量 ARK_SEARCH_TIMEOUT_S 可覆盖。
+
+    2026-10-24：硬编码 30s 的问题在于"一次卡住就吞掉整个 S3/S4 预算"——
+    审计实测 doubao 偶发 30.1s read timeout（同一模型 1.8s 时也可能），
+    一次失败等于 +30s 墙钟后还要换个 Provider 再搜一遍。
+    关思考后正常耗时 8~14s，取 12s 作为默认：正常流量照过得，卡住的传到兜底。
+    """
+    try:
+        v = float(os.environ.get("ARK_SEARCH_TIMEOUT_S", "12"))
+    except ValueError:
+        return 12.0
+    return v if 3.0 <= v <= 120.0 else 12.0
+
+
 class VolcProvider(SearchProvider):
     """火山方舟通用 Provider（responses + web_search 联网插件）。
 
@@ -74,9 +89,10 @@ class VolcProvider(SearchProvider):
             # 模型型联网搜索的长超时会阻塞路由并诱发上层重复调用。
             # 2026-10-19 复测：关掉深度思考（reasoning.effort=minimal）后
             # doubao-seed-2-1-pro/260915 约 13.8s、deepseek-v4-1-flash 约 9s
-            # （未关思考时分别是 24~75s / 9.3s）。30s 给到约 2 倍余量，
+            # （未关思考时分别是 24~75s / 9.3s）。
+            # 2026-10-24：30s 改成可配（默认 12s，见 _search_timeout），
             # 超时即交下一 Provider 兜底，不再让一次调用吃掉整个搜索预算。
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=_search_timeout()) as r:
                 data = json.loads(r.read().decode())
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,

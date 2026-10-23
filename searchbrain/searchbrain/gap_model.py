@@ -73,7 +73,7 @@ def detect_gap_with_model(query: str, evidences: list[Evidence],
         return None
     has_answer = any(r.answer for r in results)
     prompt = _build_prompt(query, evidences, has_answer)
-    text = llm.call(prompt, system=_SYSTEM)
+    text = llm.call(prompt, system=_SYSTEM, budget_s=12)
     if not text:
         return None
     gaps = _parse_gaps(text)

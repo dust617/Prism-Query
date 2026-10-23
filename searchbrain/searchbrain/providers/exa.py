@@ -28,7 +28,11 @@ class ExaProvider(SearchProvider):
     name = "exa"
     capabilities = {"search_web", "search_code", "fetch_url", "research",
                     "answer_with_citations", "global"}
-    cost_level = "medium"
+    cost_level = "high"
+    # 2026-10-24：estimated_cost 实测 0.007 美元/次——是全部源里最贵的一档
+    # （glm ¥0.01≈$0.0014、deepseek_search $0.0007、tavily/firecrawl $0.003）。
+    # 原来记作 medium（+1 成本分），在 12 分并列里靠注册顺序胜过 firecrawl/
+    # anysearch。改成 high（+0）后，同分并列时让位给更便宜的源。
     latency_class = "medium"    # 实测 1.6~1.9s
 
     def __init__(self):

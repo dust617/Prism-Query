@@ -82,6 +82,10 @@ class OpenAIProvider(SearchProvider):
                     "global", "free", "cheap"}  # 订阅内不计费 → free
     cost_level = "low"
     billing = "free"            # 订阅内不计费
+    # 2026-10-24 实测：渠道审计 13.2s（单次 31 条结果，带正文抓取），S4 deep
+    # 一轮里实测 21.5s——是 deep 模式单源最大时间黑洞。原先未声明 → 落回默认
+    # "medium"，浅层档位不吃 _LATENCY_PENALTY 的 -6，会排在快源前面。
+    latency_class = "slow"
 
     def __init__(self):
         self._secret, self._kind = resolve_openai_auth() or (None, "codex")

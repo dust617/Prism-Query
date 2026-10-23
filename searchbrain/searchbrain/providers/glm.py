@@ -17,6 +17,19 @@ _URL = "https://open.bigmodel.cn/api/paas/v4/web_search"
 _HEADERS = {"Content-Type": "application/json"}
 
 
+def _search_timeout() -> float:
+    """单次搜索等待上限（秒），SEARCHBRAIN_GLM_TIMEOUT_S 可覆盖。
+
+    2026-10-24：原来硬编码 30s，但实测 0.6~1.7s——一次卡住就等于白等 30s
+    再换源（和 doubao 同一个坑）。取 10s：≥5 倍正常耗时，卡住的尽快交兜底。
+    """
+    try:
+        v = float(os.environ.get("SEARCHBRAIN_GLM_TIMEOUT_S", "10"))
+    except ValueError:
+        return 10.0
+    return v if 3.0 <= v <= 120.0 else 10.0
+
+
 class GLMProvider(SearchProvider):
     name = "glm"
     capabilities = {"search_web", "research", "zh", "cheap"}
@@ -46,7 +59,7 @@ class GLMProvider(SearchProvider):
             headers={**_HEADERS, "Authorization": f"Bearer {self._key}"},
             method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=_search_timeout()) as r:
                 data = json.loads(r.read().decode())
         except Exception as exc:  # 网络/限流等，向上带上下文
             return ProviderResult(provider=self.name, query=request.query,
@@ -63,4 +76,6 @@ class GLMProvider(SearchProvider):
         return ProviderResult(provider=self.name, query=request.query,
                               items=items,
                               raw_metadata={"search_intent": data.get("search_intent", [])},
-                              estimated_cost=0.005)
+                              # search_std 定价 ¥0.01/次 ≈ $0.0014（原来写 0.005，
+                              # 比真值高 3.5 倍，会虚高成本预算与 _COST 分档）。
+                              estimated_cost=0.0015)

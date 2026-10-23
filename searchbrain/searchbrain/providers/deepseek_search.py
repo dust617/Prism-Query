@@ -59,7 +59,12 @@ def build_query(request: SearchRequest) -> str:
 
 class DeepSeekSearchProvider(SearchProvider):
     name = "deepseek_search"
-    capabilities = {"search_web", "research", "zh", "global", "cheap"}
+    capabilities = {"search_web", "research", "zh", "global", "cheap",
+                    "answer_with_citations"}
+    # answer_with_citations：2026-10-24 实测确认——/v1/tools/search 每条结果
+    # 自带 summary，且取 rerank 最高那条作为 answer 返回，同时给出全部 URL，
+    # 完全满足"答案 + 可引用来源"。不挂这个 tag 时，"体验/口碑"类查询
+    # （cap=answer_with_citations）只能落到 12s 的模型型源上。
     cost_level = "low"
     billing = "per_search"      # ¥5/千次成功请求
     latency_class = "fast"      # 实测 360~660ms

@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 
 from .models import SearchLevel, SearchRequest
@@ -54,6 +55,22 @@ _DEEP_NODES = {"S3", "S4"}
 _BILLING_BONUS_FIRST = {"free": 3, "quota": 3, "per_search": 0}
 _BILLING_BONUS_FOLLOWUP = {"free": 5, "quota": 5, "per_search": -4}
 
+# ── 速度优先口径（2026-10-24）────────────────────────────────────────────
+# 旧口径（上面两组）在"多源补搜"里把额度型抬 +5、按次型压 -4，结果是
+# 12s 的免费模型源稳定压过 0.4~3s 的付费 raw-search 源——用户体感就是
+# "搜索慢"，而单次真实差价只有 ¥0.005~0.01（按次源里最贵的一档也就这个量级）。
+# 打开 SEARCHBRAIN_LATENCY_PRIORITY（默认开，=0 回到旧口径）后：
+#   1) 延迟分改成与档位无关的固定值：fast +3 / medium +1 / slow -5
+#      （旧口径 S3/S4 只罚慢源 -2，慢源在深度档几乎不受约束）
+#   2) 补搜阶段的计费差异压平：free +1 / quota +2 / per_search 0
+#   3) 首轮仍保留额度型 +3（额度不用白不用，且首轮慢源已被 -5 压住）
+# 净效果：快源先上，慢源只在没有快源能覆盖同一能力时补位。
+_LATENCY_PRIORITY = os.environ.get(
+    "SEARCHBRAIN_LATENCY_PRIORITY", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+_SPEED_BONUS = {"fast": 3, "medium": 1, "slow": -5}
+_BILLING_BONUS_FOLLOWUP_SPEED = {"free": 1, "quota": 2, "per_search": 0}
+
 # 真实质量抽样后的场景适配分。这里只表达“谁更适合先查”，不把免费额度
 # 当成永久零成本：官方/价格题优先能稳定命中官方域名的 raw-search Provider；
 # 中文综合/深度题仍由火山模型搜索负责。未列出的 Provider 不加分。
@@ -81,9 +98,72 @@ def choose_capability(query: str) -> str:
     return _INTENT_CAP.get(intent, "search_web")
 
 
+def score_candidate(provider, *, intent: str, cap: str, is_zh: bool,
+                    has_proper_en: bool, level: SearchLevel,
+                    used: set[str], request: SearchRequest) -> float:
+    """给单个候选 Provider 打分（choose 与 bench_scores 共用同一套口径）。
+
+    拆成独立函数是为了让"为什么选它"可复现：调权重前先用
+    bench_scores.py 把每个源的分项摊开看，避免盲调。
+    """
+    p = provider
+    s = 0.0
+    # 语言匹配（最优先）：中文→zh 源；非中文→global 源（zh 源不并列）
+    if is_zh:
+        if "zh" in p.capabilities:
+            s += 4
+        # 含英文产品名时，双语能力（zh+global）源明显更合适
+        if has_proper_en and "zh" in p.capabilities and \
+                "global" in p.capabilities:
+            s += 3
+    else:
+        if "global" in p.capabilities:
+            s += 2
+    # 成本（同等能力下便宜优先）
+    s += _COST_BONUS.get(p.cost_level, 1)
+    # 专项能力命中（该能力越专越好）
+    if cap in ("answer_with_citations", "search_social") and \
+            cap in p.capabilities:
+        s += 2
+    # 免费源优先加分（如方舟 DeepSeek-V4-Flash 免费 token）：
+    #    同效果下优先让免费/便宜源先摸一遍，花冤枉钱前先试免费，
+    #    发现价值缺口再升级。语言匹配(+4)仍优先，不会被免费反压。
+    if "free" in p.capabilities:
+        s += 2
+    # 延迟档：速度优先口径下用与档位无关的固定分（快源先上）；
+    # 旧口径保留"浅层重罚、深度放宽"的两套分。
+    lc = getattr(p, "latency_class", "medium")
+    if _LATENCY_PRIORITY:
+        s += _SPEED_BONUS.get(lc, 0)
+    elif level.value in _DEEP_NODES:
+        s += _LATENCY_PENALTY_DEEP.get(lc, 0)
+    else:
+        s += _LATENCY_PENALTY.get(lc, 0)
+    # 计费形态：首轮让额度型先消耗（用不完也是浪费）；多源补搜阶段
+    # 速度优先口径下压平差异，旧口径把名额从按次计费源让给额度型。
+    bill = getattr(p, "billing", "quota")
+    if used:
+        table = (_BILLING_BONUS_FOLLOWUP_SPEED if _LATENCY_PRIORITY
+                 else _BILLING_BONUS_FOLLOWUP)
+    else:
+        table = _BILLING_BONUS_FIRST
+    s += table.get(bill, 0)
+    # 证据形态：需要引用时，只给答案、拿不到 URL 的源降权
+    # （无法进证据层，也做不了多源交叉验证）。
+    if request.require_citations and \
+            getattr(p, "evidence_mode", "urls") == "answer_only":
+        s -= 4
+    # 场景质量：官方价格/政策与技术资料优先实测命中官方域更稳定的源。
+    s += _INTENT_PROVIDER_BONUS.get(intent, {}).get(p.name, 0)
+    # 用户手动指定
+    if request.provider_hint and p.name == request.provider_hint:
+        s += 10
+    return s
+
+
 def choose(query: str, used: set[str], level: SearchLevel,
            request: SearchRequest) -> str | None:
-    """选下一个 Provider 名（capability 匹配 → 语言匹配 → 成本）。
+    """选下一个 Provider 名（capability 匹配 → 语言匹配 → 成本/速度）。
 
     返回 None 表示没有可用候选（应该停止）。
     """
@@ -108,53 +188,16 @@ def choose(query: str, used: set[str], level: SearchLevel,
     if not candidates:
         return None
 
-    # 3) Best-fit + Cost-aware 打分
-    best, best_score = None, -1
+    # 3) Best-fit + Cost/Speed-aware 打分。
+    # 并列时按成本档再分一次（便宜的先上），仍并列才让先注册的胜出——
+    # 2026-10-24：原来纯靠注册顺序破并列，导致最贵的 exa($0.007/次)
+    # 在 11 分并列里压过便宜一档的 firecrawl/anysearch。
+    best, best_key = None, None
     for p in candidates:
-        s = 0
-        # 语言匹配（最优先）：中文→zh 源；非中文→global 源（zh 源不并列）
-        if is_zh:
-            if "zh" in p.capabilities:
-                s += 4
-            # 含英文产品名时，双语能力（zh+global）源明显更合适
-            if has_proper_en and "zh" in p.capabilities and \
-                    "global" in p.capabilities:
-                s += 3
-        else:
-            if "global" in p.capabilities:
-                s += 2
-        # 成本（同等能力下便宜优先）
-        s += _COST_BONUS.get(p.cost_level, 1)
-        # 专项能力命中（该能力越专越好）
-        if cap in ("answer_with_citations", "search_social") and \
-                cap in p.capabilities:
-            s += 2
-        # 免费源优先加分（如方舟 DeepSeek-V4-Flash 免费 token）：
-        #    同效果下优先让免费/便宜源先摸一遍，花冤枉钱前先试免费，
-        #    发现价值缺口再升级。语言匹配(+4)仍优先，不会被免费反压。
-        if "free" in p.capabilities:
-            s += 2
-        # 延迟档：浅层档位（S1/S2）重罚慢源，避免一次 70s+ 超时拖垮整轮；
-        # 深度档（S3/S4）减轻但仍保留降权，慢源排在快源之后参与。
-        lc = getattr(p, "latency_class", "medium")
-        if level.value in _DEEP_NODES:
-            s += _LATENCY_PENALTY_DEEP.get(lc, 0)
-        else:
-            s += _LATENCY_PENALTY.get(lc, 0)
-        # 计费形态：首轮让额度型先消耗（用不完也是浪费），多源补搜阶段把
-        # 名额从按次计费源让给额度型；两者都不影响"质量分"的主导地位。
-        bill = getattr(p, "billing", "quota")
-        s += (_BILLING_BONUS_FOLLOWUP if used else _BILLING_BONUS_FIRST).get(bill, 0)
-        # 证据形态：需要引用时，只给答案、拿不到 URL 的源降权
-        # （无法进证据层，也做不了多源交叉验证）。
-        if request.require_citations and \
-                getattr(p, "evidence_mode", "urls") == "answer_only":
-            s -= 4
-        # 场景质量：官方价格/政策与技术资料优先实测命中官方域更稳定的源。
-        s += _INTENT_PROVIDER_BONUS.get(intent, {}).get(p.name, 0)
-        # 用户手动指定
-        if request.provider_hint and p.name == request.provider_hint:
-            s += 10
-        if s > best_score:
-            best_score, best = s, p.name
+        s = score_candidate(p, intent=intent, cap=cap, is_zh=is_zh,
+                            has_proper_en=has_proper_en, level=level,
+                            used=used, request=request)
+        key = (s, _COST_BONUS.get(p.cost_level, 1))
+        if best_key is None or key > best_key:
+            best_key, best = key, p.name
     return best

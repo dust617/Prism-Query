@@ -94,7 +94,7 @@ def _model_plan(query: str) -> list[SubQuery] | None:
         f"哪类来源；如果问题本身已是单个简单问题，返回空数组。"
     )
     text = llm.call(prompt, system=_SPLIT_SYSTEM, max_tokens=400,
-                    temperature=0.2)
+                    temperature=0.2, budget_s=8)
     if not text:
         return None
     return _parse_subqueries(text, query)
