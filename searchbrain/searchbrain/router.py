@@ -20,7 +20,6 @@ import re
 from .models import SearchLevel, SearchRequest
 from .policy import classify_intent
 from .providers.base import available, is_open
-
 # Source Policy 的问题类型 → 需要的搜索能力
 _INTENT_CAP = {
     "official": "search_web",               # 官方/价格 → 通用网页搜索
@@ -33,6 +32,17 @@ _INTENT_CAP = {
 
 # 中文检测：中文问题优先有中文能力的源
 _ZH = re.compile(r"[\u4e00-\u9fff]")
+# 葡语/西语检测（2026-10-24）：查巴西/拉美市场时，中文关键词只会命中国内转述，
+# 一手信息要靠 pt-BR / es-419 的本地语源。判据与 providers/gnews.py 的
+# _locale() 保持一致：葡语 ã/õ/ç + 高频虚词；西语 ñ/¿/¡ + 高频虚词。
+_PT_CHARS = re.compile(r"[ãõçÃÕÇ]")
+_ES_CHARS = re.compile(r"[ñ¿¡Ñ]")
+_PT_WORDS = re.compile(
+    r"\b(não|uma|com|mais|onde|quando|assinatura|preço|você|também|"
+    r"novela|microdrama|brasileir[oa])\b", re.I)
+_ES_WORDS = re.compile(
+    r"\b(con|más|dónde|cuándo|precio|usted|también|"
+    r"mexican[oa]|español)\b", re.I)
 
 # 成本档加分（同等能力下便宜优先）
 _COST_BONUS = {"low": 2, "medium": 1, "high": 0}
@@ -116,7 +126,8 @@ def choose_capability(query: str) -> str:
 
 def score_candidate(provider, *, intent: str, cap: str, is_zh: bool,
                     has_proper_en: bool, level: SearchLevel,
-                    used: set[str], request: SearchRequest) -> float:
+                    used: set[str], request: SearchRequest,
+                    is_pt: bool = False, is_es: bool = False) -> float:
     """给单个候选 Provider 打分（choose 与 bench_scores 共用同一套口径）。
 
     拆成独立函数是为了让"为什么选它"可复现：调权重前先用
@@ -138,6 +149,14 @@ def score_candidate(provider, *, intent: str, cap: str, is_zh: bool,
     else:
         if "global" in p.capabilities:
             s += 2
+        # 葡语/西语题：本地语源优先（2026-10-24）。中文关键词查巴西市场只能
+        # 拿到国内转述，一手动态（Globo/Globoplay 做竖屏微剧之类）只在 pt-BR
+        # 报道里。+3 而非 +4：让 gnews 与 deepseek_search 打平，靠计费/成本
+        # 兜底排序决出，不硬压通用 SERP。
+        if is_pt and "pt" in p.capabilities:
+            s += 3
+        if is_es and "es" in p.capabilities:
+            s += 3
     # 成本（同等能力下便宜优先）。现金渠道允许在深度档"按本事排"，见
     # cost_level_deep：贵不等于不能用，只在随手查（S1/S2）时先让额度源上。
     cost_level = (getattr(p, "cost_level_deep", None)
@@ -197,6 +216,10 @@ def choose(query: str, used: set[str], level: SearchLevel,
     # 用显式 ASCII 边界（Unicode \b 会把中文当词字符，"是TCP" 识别不出）
     has_proper_en = bool(re.search(
         r"(?<![A-Za-z0-9])[A-Z][a-zA-Z0-9]{2,}(?![A-Za-z0-9])", query))
+    # 葡语/西语：本地语源优先（判据与 providers/gnews.py 的 _locale 一致）
+    is_pt = bool(_PT_CHARS.search(query) or _PT_WORDS.search(query))
+    is_es = (not is_pt) and bool(
+        _ES_CHARS.search(query) or _ES_WORDS.search(query))
 
     # 0) 过滤熔断中的 Provider（避免反复戳被限流/失效的源）
     avail = [p for p in available() if not is_open(p.name)]
@@ -219,7 +242,8 @@ def choose(query: str, used: set[str], level: SearchLevel,
     for p in candidates:
         s = score_candidate(p, intent=intent, cap=cap, is_zh=is_zh,
                             has_proper_en=has_proper_en, level=level,
-                            used=used, request=request)
+                            used=used, request=request,
+                            is_pt=is_pt, is_es=is_es)
         cost_level = (getattr(p, "cost_level_deep", None) if deep else None) \
             or p.cost_level
         key = (s, _COST_BONUS.get(cost_level, 1),

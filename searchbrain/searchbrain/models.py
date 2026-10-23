@@ -131,6 +131,7 @@ class SearchTrace:
     stop_reason: str = ""
     last_gap: Optional[dict] = None   # 最后一次信息缺口（可观测）
     trigger_model: str = ""   # 灰区仲裁结果：arbitrated_search / model_no / unavailable
+    answer_source: str = ""   # 答案来源：provider（Provider 自带）/ synthesized（本地合成）
 
 
 @dataclass

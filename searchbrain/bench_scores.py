@@ -27,6 +27,9 @@ def rank(query: str, level: SearchLevel, used: set[str]):
     is_zh = bool(R._ZH.search(query))
     has_en = bool(re.search(r"(?<![A-Za-z0-9])[A-Z][a-zA-Z0-9]{2,}(?![A-Za-z0-9])", query))
     req = SearchRequest(query=query, mode=SearchMode.AUTO)
+    is_pt = bool(R._PT_CHARS.search(query) or R._PT_WORDS.search(query))
+    is_es = (not is_pt) and bool(R._ES_CHARS.search(query)
+                                 or R._ES_WORDS.search(query))
     avail = [p for p in available() if not is_open(p.name)]
     cands = [p for p in avail if cap in p.capabilities and p.name not in used]
     if not cands:
@@ -35,7 +38,7 @@ def rank(query: str, level: SearchLevel, used: set[str]):
     for p in cands:
         s = R.score_candidate(p, intent=intent, cap=cap, is_zh=is_zh,
                               has_proper_en=has_en, level=level, used=used,
-                              request=req)
+                              request=req, is_pt=is_pt, is_es=is_es)
         rows.append((s, p.name, getattr(p, "latency_class", "?")))
     rows.sort(reverse=True)
     return intent, cap, rows

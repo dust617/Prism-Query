@@ -13,6 +13,7 @@ from .tavily import TavilyProvider
 from .anysearch import AnySearchProvider
 from .doubao import VolcProvider
 from .ddg import DuckDuckGoProvider
+from .gnews import GoogleNewsProvider
 from .openai import OpenAIProvider
 
 
@@ -48,6 +49,9 @@ def load_providers() -> None:
                               "zh", "global", "cheap", "free"}, cost_level="low"))
     # DuckDuckGo：keyless 免费英文兜底（始终可用）
     register(DuckDuckGoProvider())
+    # Google News RSS：keyless 多语本地新闻源（pt-BR / es-419 / zh-CN / en-US）。
+    # 补"中文关键词搜不到葡语本地报道"的盲区，2026-10-24 加。
+    register(GoogleNewsProvider())
     # OpenAI：本机已登录 OpenAI 会话或 API Key。
     # 过期登录态直接不注册（否则每次路由都白试一次 401）。
     if openai_auth_usable():

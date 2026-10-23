@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import os
+import re
+import time
 
 from .config import Defaults, normalize_search_bias
 from .depth import Budget, compute_depth_score, decide_level
@@ -27,6 +29,35 @@ from .trigger_model import arbitrate as _trigger_arbitrate
 from . import usage as _usage
 from . import cache as _cache
 from . import jev
+from . import llm as _llm
+
+# 整轮墙钟上限（秒）：2026-10-24 加。之前只有"单源超时"和"预算/查询数"约束，
+# 深档遇到多轮补搜+读页会堆到 40s+（实测一次 40.6s），用户侧无法预期。
+# 按档位给默认值，SEARCHBRAIN_TOTAL_TIMEOUT_S 可整体覆盖。
+_TOTAL_TIMEOUT_S = {"S1": 12.0, "S2": 22.0, "S3": 40.0, "S4": 50.0}
+
+# 答案合成：Provider 只给证据不给答案时（实测 10 次里 7 次 answer=null），
+# 用最便宜可用模型把证据压成一段答案；失败/超预算就保持原样。
+_SYNTH_SYSTEM = ("你是严谨的检索助手。只能根据给定资料作答，不得编造；"
+                 "资料不足就直说还缺什么。")
+_SYNTH_MAX_ITEMS = 6
+_SYNTH_SNIPPET_CHARS = 260
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _lang_mismatch(query: str, answer: str) -> bool:
+    """答案语种和问题对不上？（2026-10-24：实测中文题拿到葡语摘要）
+
+    Provider 的 answer 往往是"我这条结果页面上的长摘要"，页面是什么语言就
+    什么语言：查 Pix 上线时间，deepseek_search 抓到葡萄牙语文章，answer 直接
+    就是葡语正文。这种答案对中文用户等于没给。
+    """
+    if not answer:
+        return False
+    ratio = len(_CJK.findall(answer)) / max(1, len(answer))
+    if _CJK.search(query):
+        return ratio < 0.05   # 中文题：答案几乎没有中文 → 错语种
+    return ratio > 0.30       # 非中文题：答案三成以上是中文 → 错语种
 
 _loaded = False
 
@@ -90,6 +121,67 @@ def _fetch_missing_pages(evidences: list[Evidence], results: list[ProviderResult
                 source_type=e.source_type, provider=source or "local",
                 relevance=e.relevance, authority=e.authority))
     return added, bool(added)
+
+
+def _total_timeout(level: SearchLevel) -> float:
+    """整轮墙钟上限（秒）。SEARCHBRAIN_TOTAL_TIMEOUT_S 可整体覆盖。"""
+    raw = os.environ.get("SEARCHBRAIN_TOTAL_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            return max(5.0, float(raw))
+        except ValueError:
+            pass
+    return _TOTAL_TIMEOUT_S.get(level.value, 40.0)
+
+
+def _answer_language(query: str) -> str:
+    """答案该用哪种语言写（2026-10-24：模型默认会跟着中文系统提示吐中文，
+    葡语问题也回中文，必须显式点名）。"""
+    if _CJK.search(query):
+        return "中文"
+    if re.search(r"[ãõçÃÕÇ]|\b(não|uma|com|mais|onde|quando|assinatura|"
+                 r"preço|você|novela|microdrama|mercado)\b", query, re.I):
+        return "巴西葡萄牙语（pt-BR）"
+    if re.search(r"[ñ¿¡Ñ]|\b(con|más|dónde|cuándo|precio|usted|"
+                 r"microdrama|mercado)\b", query, re.I):
+        return "西班牙语（es-419）"
+    return "English"
+
+
+def _synth_prompt(query: str, evidences: list[Evidence]) -> str:
+    """把证据压成给模型的提示：编号 + 标题 + 摘要 + 来源。"""
+    lines = []
+    for i, e in enumerate(evidences[:_SYNTH_MAX_ITEMS], 1):
+        snippet = " ".join((e.snippet or "").split())[:_SYNTH_SNIPPET_CHARS]
+        lines.append(f"[{i}] {e.title}\n    摘要：{snippet}\n    来源：{e.url}")
+    lang = _answer_language(query)
+    return (f"用户问题：{query}\n\n检索到的资料：\n" + "\n".join(lines) +
+            f"\n\n请**用{lang}**写一段 150~400 字的答案：先给结论，"
+            "再给关键数据与事实，引用处用 [1][2] 标注对应资料编号。"
+            "不要写'根据资料显示'这类套话，不要出现资料里没有的数字，"
+            "资料互相矛盾时明确指出矛盾。")
+
+
+def _synthesize_answer(query: str, evidences: list[Evidence],
+                       deadline: float) -> str | None:
+    """证据 → 答案（Provider 没给 answer 时兜底）。失败一律返回 None。"""
+    if not evidences:
+        return None
+    if os.environ.get("SEARCHBRAIN_SYNTH", "1").strip().lower() in (
+            "0", "false", "off", "no"):
+        return None
+    remain = deadline - time.monotonic()
+    if remain < 3.0:
+        return None
+    budget = min(12.0, remain)
+    try:
+        text = _llm.call(_synth_prompt(query, evidences), system=_SYNTH_SYSTEM,
+                         max_tokens=700, temperature=0.2,
+                         budget_s=budget, timeout=budget, race=True)
+    except Exception:
+        return None
+    text = (text or "").strip()
+    return text if len(text) >= 40 else None
 
 
 def _rank_evidence(query: str, evidences: list[Evidence]) -> list[Evidence]:
@@ -214,6 +306,8 @@ def search(request: SearchRequest | str,
     trace.level = level.value
     budget = Budget(level, max_cost or request.max_cost,
                     max_queries or request.max_queries)
+    # 整轮墙钟上限：所有后续步骤（含补搜、读页、模型缺口、重排、答案合成）共享
+    deadline = time.monotonic() + _total_timeout(level)
 
     # 3) Execution + Evidence Plane 迭代
     results: list[ProviderResult] = []
@@ -227,6 +321,10 @@ def search(request: SearchRequest | str,
     current_pref: str = ""  # 当前搜索子查询/缺口的来源偏好（影响证据权威度）
 
     while True:
+        # 整轮时间到：不管预算还剩多少都收尾（避免多轮补搜堆成 40s+）
+        if time.monotonic() > deadline:
+            trace.stop_reason = "time_budget"
+            break
         # 预算不足时：有明确缺口且预算可升级 → 动态升级；否则停止
         if not budget.can_continue:
             if last_gap and budget.can_escalate():
@@ -248,6 +346,10 @@ def search(request: SearchRequest | str,
         else:
             loop_query = request.query
             current_pref = ""
+        # 只剩不到 3s 时不再开新源：慢源单次就能吃掉 12s，开了也拿不全
+        if deadline - time.monotonic() < 3.0:
+            trace.stop_reason = "time_budget"
+            break
         cap = choose_capability(loop_query)
         pname = choose(loop_query, used, level, request)
         if pname is None:
@@ -302,7 +404,8 @@ def search(request: SearchRequest | str,
         last_gap = detect_gap(request.query, evidences, results, level, budget)
         # 读页闭环：S3/S4 且已有 URL 但 snippet 不足 → 抓 1-2 页补正文
         if last_gap is not None and level in (SearchLevel.S3, SearchLevel.S4) \
-                and budget.can_continue:
+                and budget.can_continue \
+                and time.monotonic() < deadline - 2.0:
             fetched, fetched_any = _fetch_missing_pages(evidences, results)
             if fetched_any:
                 evidences = dedupe(evidences + fetched, request.max_results)
@@ -312,7 +415,8 @@ def search(request: SearchRequest | str,
                     break
         # 深度档 + 模型启用 → 用模型判语义缺口（规则机械判断之外，决定"值不值得继续"）
         if level in (SearchLevel.S3, SearchLevel.S4) \
-                and Defaults.GAP_MODEL_ENABLED and not model_gap_checked:
+                and Defaults.GAP_MODEL_ENABLED and not model_gap_checked \
+                and time.monotonic() < deadline - 3.0:
             model_gap_checked = True
             model_gap = detect_gap_with_model(request.query, evidences, results)
             if model_gap is not None:
@@ -338,8 +442,25 @@ def search(request: SearchRequest | str,
                                     level, True)
 
     n_prov = len({r.provider for r in results if r.items or r.answer})
+    # 答案：优先用 Provider 自带的（问答型源/官方搜索自带长摘要）；
+    # 没有就本地合成——实测一半以上的搜索只有证据没有答案，用户得自己读。
+    answer = _pick_answer(results)
+    answer_source = "provider" if answer else ""
+    mismatch = bool(answer) and _lang_mismatch(request.query, answer)
+    # 该不该合成：没答案 → 要；答案是错语种 → 也要（换成本地语言重写）。
+    # S1 是"随手查"档（0.4s 量级），默认不合成；但若证据已经攒了不少
+    # （>=5 条）却一条答案都没有，那这一轮对用户就是白跑，宁可花 1~2s。
+    want_synth = (not answer or mismatch) and len(evidences) >= 3 \
+        and time.monotonic() < deadline - 3.0
+    if want_synth and (level != SearchLevel.S1 or mismatch
+                       or request.mode != SearchMode.AUTO
+                       or len(evidences) >= 5):
+        synth = _synthesize_answer(request.query, evidences, deadline)
+        if synth:
+            answer, answer_source = synth, "synthesized"
+    trace.answer_source = answer_source
     resp = SearchResponse(query=request.query,
-                          answer=_pick_answer(results),
+                          answer=answer,
                           results=evidences,
                           trace=trace,
                           confidence=confidence,

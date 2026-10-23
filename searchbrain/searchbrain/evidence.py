@@ -14,6 +14,11 @@ from .policy import _OFFICIAL, _SOCIAL, _COMMUNITY, _NEWS, _TECHNICAL
 
 
 def _source_type(url: str) -> str:
+    # Google News 的跳转链接：域名是 news.google.com，会被下面的 google.com
+    # 规则误判成 official_docs（2026-10-24 实测 gnews 条目全被标成官方文档，
+    # 权威度虚高）。必须先判成 news。
+    if "news.google.com" in url:
+        return "news"
     stone = {_OFFICIAL: "official_docs", _SOCIAL: "social",
              _COMMUNITY: "community", _TECHNICAL: "technical",
              _NEWS: "news"}
