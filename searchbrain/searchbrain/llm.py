@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import json
+import queue
+import threading
 import time
 import urllib.request
 
@@ -64,7 +66,7 @@ def _chat(url: str, key: str, model: str, system: str, prompt: str,
 
 def call(prompt: str, system: str = "", max_tokens: int = 600,
          temperature: float = 0.2, timeout: int | None = None,
-         budget_s: float | None = None) -> str | None:
+         budget_s: float | None = None, race: bool = False) -> str | None:
     """按候选池顺序尝试最便宜可用模型；全部失败返回 None。
 
     timeout：单次请求超时秒数；轻任务（如触发仲裁）可传小值避免灰区阻塞。
@@ -72,8 +74,12 @@ def call(prompt: str, system: str = "", max_tokens: int = 600,
       轻任务实测 1.8~4.8s，但方舟偶发卡到 12s+，而"逐个候选各等 timeout"会把
       最坏情况累加成 3×timeout（30s×3）。给总预算后，每个候选只拿剩余时间，
       超了就换下一个（air 池里还有 doubao/deepseek 兜底）。
+    race：并发提交所有候选，谁先成功用谁（2026-10-24 加）。串行时只要排在前面的
+      方舟入口卡住，整个预算就被它吃光，后面更快的官方接口根本没机会试——
+      实测"模型缺口判断"因此固定花掉 12s。并发下耗时 ≈ 最快的那个（1~3s），
+      代价是可能多付 1~2 次小模型调用（单次 ~$0.0002，可忽略）。
     """
-    started = time.monotonic()
+    cands = []
     for _name, url, key_env, model_env, model_default in _CANDIDATES:
         key = get_key(key_env)
         if not key:
@@ -81,6 +87,16 @@ def call(prompt: str, system: str = "", max_tokens: int = 600,
         model = get_key(model_env) or model_default
         if not model:
             continue  # 火山方舟接入点 ID 未配置，跳过
+        cands.append((url, key, model))
+    if not cands:
+        return None
+
+    if race and len(cands) > 1:
+        return _race(cands, system, prompt, max_tokens, temperature,
+                     timeout if timeout is not None else _TIMEOUT)
+
+    started = time.monotonic()
+    for url, key, model in cands:
         per = timeout
         if budget_s is not None:
             left = budget_s - (time.monotonic() - started)
@@ -91,4 +107,41 @@ def call(prompt: str, system: str = "", max_tokens: int = 600,
                      timeout=per)
         if text:
             return text
+    return None
+
+
+def _race(cands: list[tuple[str, str, str]], system: str, prompt: str,
+          max_tokens: int, temperature: float, timeout: float) -> str | None:
+    """并发跑所有候选，返回第一个成功的结果；全部失败/超时返回 None。"""
+    results: queue.Queue = queue.Queue()
+    stop = threading.Event()
+
+    def worker(url: str, key: str, model: str) -> None:
+        if stop.is_set():
+            return
+        text = _chat(url, key, model, system, prompt, max_tokens, temperature,
+                     timeout=timeout)
+        results.put(text)
+
+    threads = []
+    for url, key, model in cands:
+        t = threading.Thread(target=worker, args=(url, key, model), daemon=True)
+        t.start()
+        threads.append(t)
+
+    deadline = time.monotonic() + timeout
+    try:
+        for _ in cands:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                text = results.get(timeout=left)
+            except queue.Empty:
+                break
+            if text:
+                stop.set()
+                return text
+    finally:
+        stop.set()
     return None

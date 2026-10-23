@@ -29,6 +29,9 @@ class ExaProvider(SearchProvider):
     capabilities = {"search_web", "search_code", "fetch_url", "research",
                     "answer_with_citations", "global"}
     cost_level = "high"
+    # 深度档回到 medium：随手查让额度源先上，深度研究里 exa 的语义检索
+    # （找项目/报告/代码）确实有独特价值，该参与就参与。
+    cost_level_deep = "medium"
     # 2026-10-24：estimated_cost 实测 0.007 美元/次——是全部源里最贵的一档
     # （glm ¥0.01≈$0.0014、deepseek_search $0.0007、tavily/firecrawl $0.003）。
     # 原来记作 medium（+1 成本分），在 12 分并列里靠注册顺序胜过 firecrawl/

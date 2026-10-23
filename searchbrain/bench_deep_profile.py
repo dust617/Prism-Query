@@ -39,13 +39,14 @@ _orig_llm_call = llm_mod.call
 
 
 def _timed_llm_call(prompt, system="", max_tokens=600, temperature=0.2,
-                    timeout=None, budget_s=None):
+                    timeout=None, budget_s=None, race=False):
     s = time.monotonic()
     try:
         return _orig_llm_call(prompt, system, max_tokens, temperature,
-                              timeout=timeout, budget_s=budget_s)
+                              timeout=timeout, budget_s=budget_s, race=race)
     finally:
-        label = f"llm.call(t={timeout or '默认'},budget={budget_s or '-'})"
+        label = (f"llm.call(t={timeout or '默认'},budget={budget_s or '-'}"
+                 f"{',race' if race else ''})")
         _marks.append((label, s - _t0, time.monotonic() - s))
 
 

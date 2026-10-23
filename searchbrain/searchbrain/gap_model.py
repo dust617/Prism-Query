@@ -73,7 +73,9 @@ def detect_gap_with_model(query: str, evidences: list[Evidence],
         return None
     has_answer = any(r.answer for r in results)
     prompt = _build_prompt(query, evidences, has_answer)
-    text = llm.call(prompt, system=_SYSTEM, budget_s=12)
+    # race=True：三家并发，谁先答用谁。串行时方舟入口一卡就把 12s 预算吃光，
+    # 官方 deepseek 接口（1~2s）永远轮不到——实测"模型缺口"固定耗 12s。
+    text = llm.call(prompt, system=_SYSTEM, budget_s=8, timeout=8, race=True)
     if not text:
         return None
     gaps = _parse_gaps(text)

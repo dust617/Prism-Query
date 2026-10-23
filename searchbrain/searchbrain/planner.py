@@ -93,8 +93,9 @@ def _model_plan(query: str) -> list[SubQuery] | None:
         f"要求: 子查询互相独立、能独立搜索；source_type 表示该子查询最该信"
         f"哪类来源；如果问题本身已是单个简单问题，返回空数组。"
     )
+    # race=True：三家并发；串行会被卡住的方舟入口吃掉全部预算（见 llm.call）。
     text = llm.call(prompt, system=_SPLIT_SYSTEM, max_tokens=400,
-                    temperature=0.2, budget_s=8)
+                    temperature=0.2, budget_s=6, timeout=6, race=True)
     if not text:
         return None
     return _parse_subqueries(text, query)

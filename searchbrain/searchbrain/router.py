@@ -92,6 +92,15 @@ _INTENT_PROVIDER_BONUS = {
         # 2026-10-24 去掉 deepseek_volc 的 +2：官方题首源已是 deepseek_search(+12)，
         # 这 2 分只会让 12s 的模型源抢走"第二源"，把速度换成了没人要的分。
     },
+    # 体验/口碑题：实测 tavily 给的是带 URL 的中文社区实测贴（3s、额度内），
+    # 而模型型源 12s+ 且当天不稳定（2026-10-24 审计连续 read timeout）。
+    # ARK 两家降到第三顺位：不是禁用，是让额度内的 raw-search 先上。
+    "experience": {
+        "tavily": 3,
+        "anysearch": 2,
+        "deepseek_volc": -1,
+        "doubao": -1,
+    },
     "technical": {"exa": 7, "deepseek_search": 6, "firecrawl": 5,
                   "anysearch": 3},
     "news": {"deepseek_search": 6, "exa": 3, "anysearch": 2},
@@ -129,8 +138,11 @@ def score_candidate(provider, *, intent: str, cap: str, is_zh: bool,
     else:
         if "global" in p.capabilities:
             s += 2
-    # 成本（同等能力下便宜优先）
-    s += _COST_BONUS.get(p.cost_level, 1)
+    # 成本（同等能力下便宜优先）。现金渠道允许在深度档"按本事排"，见
+    # cost_level_deep：贵不等于不能用，只在随手查（S1/S2）时先让额度源上。
+    cost_level = (getattr(p, "cost_level_deep", None)
+                  if level.value in _DEEP_NODES else None) or p.cost_level
+    s += _COST_BONUS.get(cost_level, 1)
     # 专项能力命中（该能力越专越好）
     if cap in ("answer_with_citations", "search_social") and \
             cap in p.capabilities:
@@ -203,11 +215,14 @@ def choose(query: str, used: set[str], level: SearchLevel,
     # → 最后才让先注册的胜出。2026-10-24：原来纯靠注册顺序破并列，
     # 导致最贵的现金渠道（exa $0.007、perplexity 走 OpenRouter）压过额度源。
     best, best_key = None, None
+    deep = level.value in _DEEP_NODES
     for p in candidates:
         s = score_candidate(p, intent=intent, cap=cap, is_zh=is_zh,
                             has_proper_en=has_proper_en, level=level,
                             used=used, request=request)
-        key = (s, _COST_BONUS.get(p.cost_level, 1),
+        cost_level = (getattr(p, "cost_level_deep", None) if deep else None) \
+            or p.cost_level
+        key = (s, _COST_BONUS.get(cost_level, 1),
                _BILLING_RANK.get(getattr(p, "billing", "quota"), 1))
         if best_key is None or key > best_key:
             best_key, best = key, p.name

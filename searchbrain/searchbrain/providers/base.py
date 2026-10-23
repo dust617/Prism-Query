@@ -27,6 +27,10 @@ class SearchProvider(ABC):
     capabilities: set[str] = set()
     # 成本档：low / medium / high
     cost_level: str = "medium"
+    # 深度档（S3/S4）用的成本档；None = 沿用 cost_level。
+    # 2026-10-24：给"按次现金"的源用——随手查（S1/S2）先让额度源上，但深度
+    # 研究/重要问题允许它按本身质量竞争（贵不等于不能用）。
+    cost_level_deep: str | None = None
     # 延迟档（实测中位延迟）：fast <1s / medium 1-6s / slow >10s。
     # 慢源（模型型联网搜索）在浅层档位会被降权，只在 S3/S4 深度档参与，
     # 避免一次 70s+ 的超时把整个搜索拖垮。
