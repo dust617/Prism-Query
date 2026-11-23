@@ -8,7 +8,10 @@
 """
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastmcp import FastMCP
+from pydantic import Field
 
 from . import search as sb_search
 from .models import SearchMode, SearchRequest
@@ -17,7 +20,10 @@ mcp = FastMCP("SearchBrain")
 
 
 @mcp.tool()
-def search(query: str, mode: str = "auto", search_bias: float | None = None) -> dict:
+def search(query: Annotated[str, Field(min_length=1, max_length=1000, pattern=r"\S")],
+           mode: SearchMode = SearchMode.AUTO, search_bias: float | None = None,
+           max_queries: Annotated[int, Field(ge=1, le=12)] | None = None,
+           exact: Annotated[str, Field(min_length=1, max_length=160, pattern=r"\S")] | None = None) -> dict:
     """联网搜索：查证外部事实，返回 answer/evidence/sources/confidence。
 
     何时调用（满足任一条就搜）：
@@ -34,18 +40,18 @@ def search(query: str, mode: str = "auto", search_bias: float | None = None) -> 
     - 答案就在当前代码库/本地文件里（用本地搜索）
     - 纯创作、观点、头脑风暴
 
-    默认倾向：拿不准就搜。单次成本极低（多数量级低于答错一次的代价），
-    额度型渠道基本免费，凭过时记忆给出"看起来对"的具体事实才是真代价。
-    问题原样传入即可，是否联网、搜多深由内部 auto 模式判断。
+    适合中文资料、技术选型和多来源验证。是否联网、搜多深由内部 auto 模式判断。
+    查询可能发给独立上游；不要传入凭据、个人资料或未公开的项目正文。
 
     Args:
         query: 要搜索的问题。
-        mode: auto（自动判断）| economy（最省）| balanced | quality（多源）| deep。
+        mode: auto（判断是否联网）| economy（明确联网，优先省）| balanced | quality | deep。
         search_bias: 可选搜索倾向系数，0.5–3.0；只影响是否触发，不提高初始深度。
+        max_queries: 可选渠道次数上限（1–12），失败也占名额；不提高当前档位的上限。
+        exact: 可选字面词，如参数名。只返回可见标题、摘要或 URL 包含它的证据；不代表已查全文。
     """
-    mode_enum = SearchMode(mode) if mode in SearchMode._value2member_map_ \
-        else SearchMode.AUTO
-    request = SearchRequest(query=query, mode=mode_enum, search_bias=search_bias)
+    request = SearchRequest(query=query, mode=mode, search_bias=search_bias,
+                            max_queries=max_queries, exact=exact)
     return sb_search(request).to_dict()
 
 

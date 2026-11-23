@@ -94,9 +94,11 @@ class TriggerArbitrateFallsBackTests(unittest.TestCase):
 
     def test_uses_jev_when_available(self):
         from searchbrain import trigger_model
-        with patch.object(trigger_model.jev, "noul", return_value=0.9):
+        with patch.object(trigger_model.jev, "available", return_value=True), \
+                patch.object(trigger_model.jev, "noul", return_value=0.9):
             self.assertTrue(trigger_model.arbitrate("某渠道怎么样"))
-        with patch.object(trigger_model.jev, "noul", return_value=0.1):
+        with patch.object(trigger_model.jev, "available", return_value=True), \
+                patch.object(trigger_model.jev, "noul", return_value=0.1):
             self.assertFalse(trigger_model.arbitrate("TCP 与 UDP 的区别"))
 
     def test_falls_back_to_llm_when_jev_missing(self):

@@ -31,6 +31,10 @@ _TOPIC_NOISE = re.compile(
     r"怎么样|如何|吗|呢|[?？]",
     re.I,
 )
+_OFFICIAL_HINT = re.compile(
+    r"[,，;；]?\s*(?:(?:优先|只看|请找|查找|引用)\s*(?:官方文档|官网)|(?:prefer|use)\s+official\s+(?:docs|documentation))",
+    re.I,
+)
 
 
 # 复杂信号：规则拆不出、但值得用模型语义拆分的调研/分析/比较类问题
@@ -76,7 +80,11 @@ def _rule_plan(query: str) -> list[str]:
     subjects, topic = _split_compare(query)
     if not subjects:
         return []
-    subs = [f"{s} {topic}".strip() for s in subjects]
+    if _OFFICIAL_HINT.search(topic):
+        topic = _OFFICIAL_HINT.sub(" ", topic).strip(" ,，;；")
+        subs = [f"{s} official documentation {topic}".strip() for s in subjects]
+    else:
+        subs = [f"{s} {topic}".strip() for s in subjects]
     # 拆分后与原 query 相同则无意义
     if len(subs) < 2 or subs == [query]:
         return []
@@ -137,7 +145,8 @@ def plan(query: str, level: SearchLevel) -> list[SubQuery]:
     # 1) 规则版：多对象比较/选择（免费、快、可解释）
     subs = _rule_plan(query)
     if subs:
-        return [SubQuery(text=s) for s in subs]
+        pref = "official" if _OFFICIAL_HINT.search(query) else "web"
+        return [SubQuery(text=s, source_type=pref) for s in subs]
     # 2) 模型版：复杂问题语义拆分（最便宜可用模型，失败回退原 query）
     if _MODEL_WORTHY.search(query):
         model_subs = _model_plan(query)

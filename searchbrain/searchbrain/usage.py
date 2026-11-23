@@ -26,6 +26,8 @@ def record(resp: SearchResponse,
     tokens_by_provider: {provider: token数}，由 orchestrator 从
     ProviderResult.raw_metadata 汇总传入（SearchResponse 已归一化，不含此信息）。
     """
+    if os.environ.get("SEARCHBRAIN_DISABLE_USAGE_LOG") == "1":
+        return
     try:
         _LOG_DIR.mkdir(parents=True, exist_ok=True)
         tokens = tokens_by_provider or {}
@@ -35,6 +37,7 @@ def record(resp: SearchResponse,
             "level": resp.trace.level,
             "providers": resp.trace.providers_used,
             "queries": resp.trace.queries,
+            "attempted_providers": resp.trace.attempted_providers,
             "cost": round(resp.trace.estimated_cost, 6),
             "latency_ms": resp.trace.latency_ms,
             "stop": resp.trace.stop_reason,

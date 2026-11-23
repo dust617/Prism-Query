@@ -8,23 +8,50 @@ from __future__ import annotations
 
 import datetime as _dt
 import re as _re
+from dataclasses import replace
+from urllib.parse import urlsplit
 
 from .models import Evidence, InfoGap, ProviderResult, SearchItem, SearchLevel
-from .policy import _OFFICIAL, _SOCIAL, _COMMUNITY, _NEWS, _TECHNICAL
+from .policy import _NEWS
+
+_OFFICIAL_HOSTS = (
+    "openai.com", "anthropic.com", "bigmodel.cn", "aliyun.com", "azure.com",
+    "aws.amazon.com", "google.com", "microsoft.com", "firecrawl.dev", "exa.ai",
+    "tavily.com", "python.org", "astral.sh", "tauri.app", "electronjs.org",
+    "opencode.ai", "rust-lang.org", "kubernetes.io", "nodejs.org", "mozilla.org",
+    "w3.org", "voidtools.com",
+)
+
+
+def _web_host(url: str) -> str:
+    try:
+        parsed = urlsplit(url)
+        return (parsed.hostname or "").casefold().rstrip(".") if parsed.scheme in ("http", "https") else ""
+    except ValueError:
+        return ""
+
+
+def _under(host: str, domains: tuple[str, ...]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
 
 
 def _source_type(url: str) -> str:
     # Google News 的跳转链接：域名是 news.google.com，会被下面的 google.com
     # 规则误判成 official_docs（2026-10-24 实测 gnews 条目全被标成官方文档，
     # 权威度虚高）。必须先判成 news。
-    if "news.google.com" in url:
+    host = _web_host(url)
+    if _under(host, ("news.google.com",)):
         return "news"
-    stone = {_OFFICIAL: "official_docs", _SOCIAL: "social",
-             _COMMUNITY: "community", _TECHNICAL: "technical",
-             _NEWS: "news"}
-    for pat, label in stone.items():
-        if pat.search(url):
-            return label
+    if _under(host, _OFFICIAL_HOSTS) or host.endswith((".gov", ".gov.br", ".gov.uk", ".edu", ".mil")):
+        return "official_docs"
+    if _under(host, ("x.com", "twitter.com", "weibo.com", "threads.net", "reddit.com", "t.me", "facebook.com")):
+        return "social"
+    if _under(host, ("github.com", "stackoverflow.com", "zhihu.com", "v2ex.com", "discord.com")) or host.startswith("forum."):
+        return "community"
+    if _under(host, ("gitlab.com", "arxiv.org", "readthedocs.io")) or host.startswith(("docs.", "developers.", "developer.")):
+        return "technical"
+    if _NEWS.search(host):
+        return "news"
     return "web"
 
 
@@ -33,6 +60,8 @@ def normalize(result: ProviderResult) -> list[Evidence]:
     now = _dt.datetime.now().isoformat(timespec="seconds")
     evs = []
     for it in result.items:
+        if not _web_host(it.url):
+            continue
         evs.append(Evidence(
             url=it.url, title=it.title, snippet=it.snippet,
             source_type=_source_type(it.url), provider=result.provider,
@@ -43,22 +72,76 @@ def normalize(result: ProviderResult) -> list[Evidence]:
     return evs
 
 
-def dedupe(evidences: list[Evidence], max_items: int = 8) -> list[Evidence]:
-    """按 url 去重；多 Provider 时按源均衡保留。"""
-    seen: set[str] = set()
-    by_src: dict[str, list[Evidence]] = {}
-    for e in evidences:
-        by_src.setdefault(e.provider, []).append(e)
-    per_src = max(2, max_items // max(1, len(by_src)))
+def _fair_slice(items: list[Evidence], limit: int) -> list[Evidence]:
+    """同一来源里按搜索批次轮转，避免前一个子查询占满名额。"""
+    if limit <= 0 or not items:
+        return []
+    groups: list[list[Evidence]] = []
+    pos: dict[int, int] = {}
+    for e in items:
+        key = int(getattr(e, "batch", 0) or 0)
+        slot = pos.get(key)
+        if slot is None:
+            pos[key] = len(groups)
+            groups.append([e])
+        else:
+            groups[slot].append(e)
+    if len(groups) <= 1:
+        return items[:limit]
     out: list[Evidence] = []
-    for items in by_src.values():
-        for e in items[:per_src]:
-            if e.url and e.url in seen:
-                continue
-            if e.url:
-                seen.add(e.url)
-            out.append(e)
-    return out[:max_items]
+    cursors = [0] * len(groups)
+    while len(out) < limit:
+        moved = False
+        for i, group in enumerate(groups):
+            cur = cursors[i]
+            if cur < len(group):
+                out.append(group[cur])
+                cursors[i] = cur + 1
+                moved = True
+                if len(out) >= limit:
+                    break
+        if not moved:
+            break
+    return out
+
+
+def dedupe(evidences: list[Evidence], max_items: int = 8) -> list[Evidence]:
+    """按 url 去重；多 Provider、多子查询时轮转保留，不让先到的结果占满名额。"""
+    unique: dict[str, Evidence] = {}
+    order: list[str] = []
+    for e in evidences:
+        prev = unique.get(e.url)
+        if prev is None:
+            unique[e.url] = e
+            order.append(e.url)
+        elif len(e.snippet) > len(prev.snippet):
+            # The same page may have been fetched again for a richer excerpt.
+            unique[e.url] = replace(prev, snippet=e.snippet)
+    by_src: dict[str, list[Evidence]] = {}
+    for url in order:
+        e = unique[url]
+        by_src.setdefault(e.provider, []).append(e)
+    if not by_src:
+        return []
+    if len(by_src) == 1:
+        return _fair_slice(next(iter(by_src.values())), max_items)
+    per_src = max(2, max_items // len(by_src))
+    taken = [(src, _fair_slice(items, per_src)) for src, items in by_src.items()]
+    out: list[Evidence] = []
+    cursors = [0] * len(taken)
+    while len(out) < max_items:
+        moved = False
+        for i, (_src, items) in enumerate(taken):
+            cur = cursors[i]
+            if cur < len(items):
+                out.append(items[cur])
+                cursors[i] = cur + 1
+                moved = True
+                if len(out) >= max_items:
+                    break
+        if not moved:
+            break
+    return out
 
 
 # 证据层 source_type 标签 → Source Policy 偏好表键：
@@ -103,12 +186,17 @@ _STOP = {
 
 
 def _terms(text: str) -> set[str]:
-    """把文本切成检索词：英文单词（>=2 字符）+ 中文二元组（去标点/数字）。"""
+    """把文本切成检索词：英文单词（>=2 字符）+ 中文二元组；单字中文也保留。"""
     terms: set[str] = set()
     for w in _re.findall(r"[a-z0-9]{2,}", text.lower()):
         if w not in _STOP:
             terms.add(w)
-    for run in _re.findall(r"[\u4e00-\u9fff]{2,}", text):
+    for run in _re.findall(r"[\u4e00-\u9fff]+", text):
+        if run in _STOP:
+            continue
+        if len(run) == 1:
+            terms.add(run)
+            continue
         for i in range(len(run) - 1):
             bigram = run[i:i + 2]
             if bigram not in _STOP:
@@ -120,14 +208,70 @@ def lexical_relevance(query: str, evidence: Evidence) -> float:
     """query 与 title+snippet 的词面重合度（0-1）。
 
     多数 Provider 不返回 score，relevance 长期为 0；这里用词面重合
-    给一个可解释的相关性估计，供结果排序使用。
+    给一个可解释的相关性估计，供结果排序使用。整句命中再加一档，
+    避免只靠二元组把打乱顺序的页面和原句排成一样高。
     """
     q_terms = _terms(query)
     if not q_terms:
         return 0.0
-    text_terms = _terms(f"{evidence.title} {evidence.snippet}")
-    hit = sum(1 for t in q_terms if t in text_terms)
-    return hit / len(q_terms)
+    text = f"{evidence.title} {evidence.snippet}"
+    text_terms = _terms(text)
+    hit = sum(1 for t in q_terms if t in text_terms or (len(t) == 1 and t in text))
+    score = hit / len(q_terms)
+    for run in _re.findall(r"[\u4e00-\u9fff]{4,}", query):
+        if run in text:
+            score += 0.2
+            break
+    words = [w for w in _re.findall(r"[a-z0-9]{2,}", query.lower()) if w not in _STOP]
+    if len(words) >= 2 and " ".join(words) in text.lower():
+        score += 0.2
+    return min(1.0, score)
+
+
+def blended_relevance(query: str, evidence: Evidence) -> float:
+    """词面分和 Provider 分取较高者。
+
+    Provider 分常常只有 0.1~0.3，若直接拿来替代词面分，标题原句命中
+    会被一条弱语义分压到后面。大于 1 的分（BM25 一类）先压进 0~1。
+    """
+    lexical = lexical_relevance(query, evidence)
+    raw = evidence.relevance or 0.0
+    if raw <= 0:
+        provider = 0.0
+    elif raw <= 1:
+        provider = raw
+    else:
+        provider = raw / (raw + 1.0)
+    return max(lexical, provider)
+
+
+# 抓下来是壳页、验证页，或问中文/英文时排上来的外语镜像。
+_THIN_PAGE = _re.compile(
+    r"fallback|enable javascript|just a moment|access denied|please enable|交互式内容",
+    _re.I)
+_OTHER_LOCALE = _re.compile(
+    r"https?://[^/\s]+/(?:ja|jp|fr|ro|de|ko|pt-br|pt|es|ru|pl|it|nl|vi|th|id)(?:/|[?#]|$)",
+    _re.I)
+_STALE_LISTING = _re.compile(r"previous-releases|old-releases", _re.I)
+_WANTS_CURRENT = _re.compile(r"当前|最新|现在|稳定版|lts|current|latest", _re.I)
+_FORUM_DUMP = _re.compile(r"发表于|【摘要】|楼主")
+
+
+def presentation_factor(query: str, evidence: Evidence) -> float:
+    """把壳页和语种对不上的镜像从排序里压下去，不改原始证据。"""
+    factor = 1.0
+    blob = f"{evidence.title} {evidence.snippet}"
+    if _THIN_PAGE.search(blob):
+        factor *= 0.35
+    if _OTHER_LOCALE.search(evidence.url or "") and (
+            _re.search(r"[\u4e00-\u9fff]", query) or _re.search(r"[A-Za-z]", query)):
+        factor *= 0.55
+    url = evidence.url or ""
+    if _WANTS_CURRENT.search(query) and _STALE_LISTING.search(url):
+        factor *= 0.45
+    if _WANTS_CURRENT.search(query) and _FORUM_DUMP.search(blob):
+        factor *= 0.4
+    return factor
 
 
 def assess(query: str, evidences: list[Evidence],

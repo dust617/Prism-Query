@@ -51,11 +51,15 @@ class DuckDuckGoProvider(SearchProvider):
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 page = r.read().decode("utf-8", "ignore")
+                status = r.status
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
                                   raw_metadata={"error": str(exc)[:200]})
 
         links = _RE_LINK.findall(page)
+        if not links and (status == 202 or "anomaly-modal" in page or "challenge-form" in page):
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": "DuckDuckGo returned a challenge"})
         snippets = _RE_SNIPPET.findall(page)
         items = []
         for i, (href, title) in enumerate(links[: request.max_results]):

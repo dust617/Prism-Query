@@ -34,7 +34,7 @@ _PT_CHARS = re.compile(r"[ãõçÃÕÇ]")
 _ES_CHARS = re.compile(r"[ñ¿¡Ñ]")
 _PT_WORDS = re.compile(
     r"\b(não|uma|com|mais|onde|quando|assinatura|preço|você|também|já|"
-    r"novela|microdrama|mercado brasileiro|brasileir[oa])\b", re.I)
+    r"novela|microdrama|brasil|notícias|brasileir[oa])\b", re.I)
 _ES_WORDS = re.compile(
     r"\b(con|más|dónde|cuándo|precio|usted|también|ya|novela|"
     r"mercado mexicano|mexican[oa]|español)\b", re.I)

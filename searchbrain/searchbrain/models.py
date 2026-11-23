@@ -40,6 +40,7 @@ class SearchRequest:
     max_queries: Optional[int] = None             # 查询次数上限
     search_bias: Optional[float] = None           # 搜索倾向系数（None=用全局默认）
     require_citations: bool = True
+    exact: Optional[str] = None                  # 可见标题 / 摘要 / URL 必须包含的字面串
 
 
 @dataclass
@@ -80,6 +81,7 @@ class Evidence:
     relevance: float = 0.0            # 与问题的相关性
     authority: float = 0.0            # 该类型来源的权威度（由 Policy 决定，非固定）
     source_pref: str = ""            # 来自子查询/gap 的来源偏好类型（空=无偏好）
+    batch: int = 0                    # 同一轮搜索的批次，供去重时保住后一个主题
 
 
 @dataclass
@@ -124,6 +126,10 @@ class SearchTrace:
     providers_used: list[str] = field(default_factory=list)
     capabilities_used: list[str] = field(default_factory=list)
     queries: int = 0
+    attempted_providers: list[str] = field(default_factory=list)  # 不含缓存，含失败
+    failed_providers: list[str] = field(default_factory=list)
+    planned_subqueries: int = 0
+    covered_subqueries: int = 0
     rounds: int = 0
     cache_hits: int = 0
     estimated_cost: float = 0.0
@@ -175,6 +181,10 @@ class SearchResponse:
                 "depth_score": round(self.trace.depth_score, 4),
                 "providers": self.trace.providers_used,
                 "queries": self.trace.queries,
+                "attempted_providers": self.trace.attempted_providers,
+                "failed_providers": self.trace.failed_providers,
+                "planned_subqueries": self.trace.planned_subqueries,
+                "covered_subqueries": self.trace.covered_subqueries,
                 "cache_hits": self.trace.cache_hits,
                 "cost": round(self.trace.estimated_cost, 5),
                 "latency_ms": self.trace.latency_ms,

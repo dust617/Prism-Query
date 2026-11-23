@@ -29,27 +29,18 @@ _PREF = {
                 "news": 0.5, "social": 0.3},
 }
 
-# 来源类型 → 域名特征
-_OFFICIAL = re.compile(
-    r"(\.gov|\.gob|\.gov\.br|docs\.|openai\.com|anthropic\.com|bigmodel\.cn|"
-    r"aliyun\.com|azure\.com|aws\.amazon\.com|google\.com|developers\.|"
-    r"platform\.|microsoft\.com|firecrawl\.dev|exa\.ai|tavily\.com"
-    r"|\.org$|\.edu$|\.mil)", re.I)
-_COMMUNITY = re.compile(r"(github\.com|stackoverflow\.com|reddit\.com|"
-                        r"zhihu\.com|v2ex\.com|discord|forum|issues)", re.I)
-_SOCIAL = re.compile(r"(x\.com|twitter\.com|weibo\.com|threads\.net|"
-                     r"reddit\.com|t\.me|facebook\.com)", re.I)
 _NEWS = re.compile(
     r"(news|reuters|bloomberg|bbc|cnn|techcrunch|the-verge|"
     r"theverge|36kr|pingwest|ithome|sina|163|sohu|qq\.com)", re.I)
-_TECHNICAL = re.compile(r"(github\.com|stackoverflow\.com|gitlab|"
-                        r"readthedocs|w3\.org|arxiv|docs\.|developer\.)", re.I)
-
 
 def classify_intent(query):
     """判断问题最偏向哪种来源。"""
     q = query.lower()
+    if re.search(r"优先\s*(?:官方文档|官网)|只看\s*(?:官方文档|官网)|\bofficial\s+(?:docs|documentation|website)\b", q):
+        return "official"
     # 技术/代码/开源类优先（GitHub issues 等不应算"体验"类）
+    if re.search(r"(?<!\w)--[a-z][a-z0-9_-]+\b", q):
+        return "technical"
     if re.search(r"github|gitlab|开源|代码|源码|框架|electron|tauri|react|vue|"
                  r"sdk|library|dependency|npm|pip|stackoverflow|技术栈|活跃度|stars|项目仓库", q):
         return "technical"
@@ -59,11 +50,13 @@ def classify_intent(query):
     if re.search(r"舆情|怎么看|讨论|争议|社区|x上|twitter|reddit|论坛|"
                  r"opinion|discuss|sentiment|social", q):
         return "social"
-    if re.search(r"新闻|最新.*发布|宣布|推出|行情|动态|news|release|"
+    if re.search(r"最新(?:稳定)?版本?|latest (?:stable )?version\b", q):
+        return "official"
+    if re.search(r"新闻|最新.*发布|宣布|推出|行情|动态|news|release|not[ií]cias|"
                  r"announce|trend", q):
         return "news"
     if re.search(r"官方|api|mcp|文档|docs|接口|参数|价格|多少钱|单价|支持|规格|"
-                 r"spec|how much|price|support|能不能|好不好|收费标准", q):
+                 r"\bofficial\b|\bdocumentation\b|spec|how much|price|support|能不能|好不好|收费标准", q):
         return "official"
     return "general"
 

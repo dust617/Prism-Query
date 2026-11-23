@@ -42,6 +42,9 @@ class ExaProvider(SearchProvider):
         self._key = get_key("EXA_API_KEY")
         # 有 key 走官方按次计费（$7/1k）；无 key 走托管 MCP 免费额度。
         self.billing = "per_search" if self._key else "free"
+        if not self._key:
+            self.cost_level = self.cost_level_deep = "low"
+            self.capabilities = self.capabilities | {"free"}
 
     def search(self, request: SearchRequest) -> ProviderResult:
         if not self._key:
@@ -115,21 +118,23 @@ class ExaProvider(SearchProvider):
 
     @staticmethod
     def _mcp_text(raw: str) -> str:
-        """从 SSE 响应（data: {...}）提取 result.content 的 text。"""
-        for line in raw.splitlines():
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
+        """兼容托管 MCP 的整段 JSON 和 SSE 文本块。"""
+        payloads = [raw] if raw.lstrip().startswith("{") else [
+            line[5:].strip() for line in raw.splitlines() if line.startswith("data:")
+        ]
+        for payload in payloads:
             if not payload:
                 continue
             try:
                 obj = json.loads(payload)
-            except Exception:
+            except json.JSONDecodeError:
                 continue
-            if obj.get("result"):
-                for c in (obj["result"].get("content") or []):
-                    if isinstance(c, dict) and c.get("type") == "text":
-                        return c.get("text") or ""
+            result = obj.get("result") if isinstance(obj, dict) else None
+            if isinstance(result, dict) and not result.get("isError"):
+                texts = [c["text"] for c in (result.get("content") or [])
+                         if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str)]
+                if texts:
+                    return "\n".join(texts)
         return ""
 
     def answer(self, query: str) -> ProviderResult:

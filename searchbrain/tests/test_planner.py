@@ -25,7 +25,15 @@ class PlanTests(unittest.TestCase):
     def test_split_vs(self) -> None:
         subs = plan("Electron vs Tauri 哪个更适合桌面应用", SearchLevel.S3)
         self.assertEqual([s.text for s in subs],
-                         ["Electron 桌面应用", "Tauri 桌面应用"])
+                          ["Electron 桌面应用", "Tauri 桌面应用"])
+
+    def test_official_hint_stays_with_each_subject(self) -> None:
+        subs = plan("比较 Tauri 和 Electron 的架构及应用体积，优先官方文档", SearchLevel.S3)
+        self.assertEqual([s.text for s in subs], [
+            "Tauri official documentation 架构及应用体积",
+            "Electron official documentation 架构及应用体积",
+        ])
+        self.assertEqual([s.source_type for s in subs], ["official", "official"])
 
     def test_no_split_for_shallow_level(self) -> None:
         subs = plan("比较 Tavily、Exa、Firecrawl 的优缺点", SearchLevel.S1)
@@ -124,6 +132,8 @@ class OrchestratorPlanTests(unittest.TestCase):
                 mock.patch.object(orchestrator._cache, "put"), \
                 mock.patch.object(orchestrator._usage, "record"), \
                 mock.patch.object(orchestrator, "detect_gap_with_model",
+                                  return_value=None), \
+                mock.patch.object(orchestrator, "lookup_official_release",
                                   return_value=None):
             orchestrator.search(req)
         # 不拆分：只搜原 query

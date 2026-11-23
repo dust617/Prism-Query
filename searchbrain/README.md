@@ -106,6 +106,14 @@ PYTHONIOENCODING=utf-8 python -m searchbrain "你的问题" --json
 python -m searchbrain.mcp_server
 ```
 
+OpenCode V2 可使用项目级 `mcp.servers.searchbrain`：stdio 命令 `python -X utf8 -m searchbrain.mcp_server`，`cwd` 指向含 `pyproject.toml` 的项目目录。建议试用时设 `SEARCHBRAIN_KEYLESS=1`：不读本机凭据文件或 OAuth 缓存，也不使用继承的 API key，仅注册 Exa 托管 MCP、DuckDuckGo 和 Google News。可再设 `SEARCHBRAIN_DISABLE_CACHE=1` 和 `SEARCHBRAIN_DISABLE_USAGE_LOG=1`，避免存本次查询。未启用免 key 时，既有客户端行为保持默认。
+
+MCP 可选 `max_queries`（1–12），只收紧档位预算；失败的渠道也占名额。`trace.attempted_providers` 包含失败的尝试，不含缓存。美元成本仍是估算，不是账单硬上限，也不包含所有模型辅助动作。
+
+- `auto` 可以判定不联网；明确要搜简短关键词时用 `economy`，不是让 `auto` 猜。复杂比较用 `quality`，`trace.covered_subqueries` 可区分对象是否有证据；同一个引擎覆盖两个对象不代表独立交叉验证。
+- 查确切参数名、错误码可传 `exact`，它只校验可见标题、摘要或 URL，不搜索整页；返回 `exact_not_found_in_preview` 时，如需确认全文请再读原文。
+- 单一 Python 或 Node.js 当前版本题可用官网发布清单补证，避免误把旧补丁或预发布当最新稳定版。安装、兼容和多产品比较仍走通用搜索。
+
 ---
 
 ## 📦 输出结构 / Output (one schema everywhere)

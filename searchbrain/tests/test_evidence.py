@@ -25,6 +25,15 @@ class SourceTypeTests(unittest.TestCase):
     def test_fallback_web(self) -> None:
         self.assertEqual(_source_type("https://some-random-site.example/x"), "web")
 
+    def test_false_authority_is_not_inferred_from_url_text(self) -> None:
+        self.assertEqual(_source_type("https://example.com/https://openai.com/docs"), "web")
+        self.assertEqual(_source_type("https://openai.com.example.com/docs"), "web")
+        self.assertEqual(_source_type("https://news.google.com/rss/x"), "news")
+
+    def test_normalize_ignores_non_web_url(self) -> None:
+        result = ProviderResult("test", "test", items=[SearchItem("bad", "file:///private")])
+        self.assertEqual(normalize(result), [])
+
 
 class AuthorityTests(unittest.TestCase):
     def test_official_intent_gives_official_full_authority(self) -> None:
@@ -74,6 +83,22 @@ class DedupeTests(unittest.TestCase):
         evs = [self._mk(f"http://x/{i}", "p1") for i in range(20)]
         self.assertLessEqual(len(dedupe(evs, max_items=8)), 8)
 
+    def test_later_batch_is_not_dropped_when_one_provider_fills_the_cap(self) -> None:
+        first = [Evidence(url=f"https://a/{i}", provider="same", snippet="a", batch=1)
+                 for i in range(8)]
+        second = [Evidence(url=f"https://b/{i}", provider="same", snippet="b", batch=2)
+                  for i in range(8)]
+        urls = [e.url for e in dedupe(first + second, max_items=4)]
+        self.assertTrue(any(url.startswith("https://a/") for url in urls))
+        self.assertTrue(any(url.startswith("https://b/") for url in urls))
+
+    def test_duplicate_url_enriches_snippet_without_claiming_second_source(self) -> None:
+        first = Evidence(url="https://example.com/", provider="search", snippet="short", source_pref="official")
+        fetched = Evidence(url=first.url, provider="fetch", snippet="longer excerpt from the same URL")
+        kept, = dedupe([first, fetched])
+        self.assertEqual((kept.provider, kept.snippet, kept.source_pref),
+                         ("search", fetched.snippet, "official"))
+
 
 class LexicalRelevanceTests(unittest.TestCase):
     def test_match_scores_higher_than_no_match(self) -> None:
@@ -92,6 +117,17 @@ class LexicalRelevanceTests(unittest.TestCase):
         s = lexical_relevance("foo bar", ev)
         self.assertGreaterEqual(s, 0.0)
         self.assertLessEqual(s, 1.0)
+
+    def test_exact_phrase_outranks_shuffled_bigrams(self) -> None:
+        exact = Evidence(url="http://exact", title="采集箱认领流程", snippet="")
+        shuffled = Evidence(url="http://mix", title="认领后才进入采集箱", snippet="")
+        query = "采集箱认领流程"
+        self.assertGreater(lexical_relevance(query, exact),
+                           lexical_relevance(query, shuffled))
+
+    def test_single_cjk_character_is_searchable(self) -> None:
+        ev = Evidence(url="http://x", title="税率说明", snippet="")
+        self.assertGreater(lexical_relevance("税", ev), 0.0)
 
 
 class ClassifyIntentTests(unittest.TestCase):

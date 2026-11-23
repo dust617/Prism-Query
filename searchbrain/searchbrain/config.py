@@ -8,21 +8,17 @@ import math
 import os
 from pathlib import Path
 
-# 向上查找 .searchbrain-credentials.env（可能在包目录或项目根）
-_CRED_CANDIDATES = [
-    Path(__file__).resolve().parent.parent.parent,  # 项目根
-    Path(__file__).resolve().parent.parent,        # packages 目录
-]
-CRED_FILE = None
-for _d in _CRED_CANDIDATES:
-    _p = _d / ".searchbrain-credentials.env"
-    if _p.exists():
-        CRED_FILE = _p
-        break
-CRED_FILE = CRED_FILE or (Path(os.environ.get(
-    "SEARCHBRAIN_CRED_FILE",
-    Path(__file__).resolve().parent.parent.parent / ".searchbrain-credentials.env",
-)))
+KEYLESS = os.environ.get("SEARCHBRAIN_KEYLESS", "").strip().lower() in ("1", "true", "on", "yes")
+
+def _credential_file() -> Path:
+    # 显式路径优先；未设置时才保留旧客户端的自动发现顺序。
+    explicit = os.environ.get("SEARCHBRAIN_CRED_FILE")
+    if explicit:
+        return Path(explicit)
+    roots = (Path(__file__).resolve().parent.parent.parent,
+             Path(__file__).resolve().parent.parent)
+    candidates = [root / ".searchbrain-credentials.env" for root in roots]
+    return next((path for path in candidates if path.exists()), candidates[0])
 
 
 def _load_dotenv(path: Path) -> None:
@@ -58,13 +54,14 @@ def _load_auth_json() -> None:
             os.environ[env_name] = val
 
 
-_load_dotenv(CRED_FILE)
-_load_auth_json()
+if not KEYLESS:
+    _load_dotenv(_credential_file())
+    _load_auth_json()
 
 
 def get_key(name: str) -> str | None:
     """读取一个凭据，未配置返回 None。"""
-    return os.environ.get(name) or None
+    return None if KEYLESS else (os.environ.get(name) or None)
 
 
 def _jwt_expired(token: str) -> bool:
@@ -110,6 +107,8 @@ def resolve_openai_auth() -> tuple[str, str] | None:
 
     绝不在日志或返回值中泄露 secret；调用方负责脱敏。
     """
+    if KEYLESS:
+        return None
     import json as _json
     from pathlib import Path as _Path
 

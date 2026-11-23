@@ -39,7 +39,7 @@ _PT_CHARS = re.compile(r"[ãõçÃÕÇ]")
 _ES_CHARS = re.compile(r"[ñ¿¡Ñ]")
 _PT_WORDS = re.compile(
     r"\b(não|uma|com|mais|onde|quando|assinatura|preço|você|também|"
-    r"novela|microdrama|brasileir[oa])\b", re.I)
+    r"novela|microdrama|brasil|notícias|brasileir[oa])\b", re.I)
 _ES_WORDS = re.compile(
     r"\b(con|más|dónde|cuándo|precio|usted|también|"
     r"mexican[oa]|español)\b", re.I)
@@ -222,7 +222,11 @@ def choose(query: str, used: set[str], level: SearchLevel,
         _ES_CHARS.search(query) or _ES_WORDS.search(query))
 
     # 0) 过滤熔断中的 Provider（避免反复戳被限流/失效的源）
-    avail = [p for p in available() if not is_open(p.name)]
+    # RSS 不是通用网页检索。低成本/快不该把通用题或官方查证带到新闻转载；
+    # 保留新闻以及葡语/西语本地资料的既有路由。
+    avail = [p for p in available() if not is_open(p.name)
+             and (p.name != "gnews" or intent == "news" or is_pt or is_es
+                  or request.provider_hint == p.name)]
     # 1) 先找"最适合"的：支持所需能力的 Provider
     candidates = [p for p in avail
                   if cap in p.capabilities and p.name not in used]

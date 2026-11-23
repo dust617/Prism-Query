@@ -98,8 +98,8 @@ class Budget:
                  max_queries: int | None = None):
         q, qmax, r = _LEVEL_BUDGET.get(level, (2, 4, 2))
         self.level = level
-        self.initial_queries = q
-        self.max_queries = max_queries or qmax
+        self.max_queries = qmax if max_queries is None else min(qmax, max(0, max_queries))
+        self.initial_queries = min(q, self.max_queries)
         self.max_cost = max_cost if max_cost is not None else 0.20
         self.used_queries = 0
         self.used_cost = 0.0
@@ -116,6 +116,7 @@ class Budget:
     def can_escalate(self) -> bool:
         """是否还能动态升级（预算还没到绝对上限）。"""
         return (self.used_queries < self.max_queries
+                and self.used_cost < self.max_cost
                 and self.round < self.max_rounds)
 
     def escalate(self) -> None:

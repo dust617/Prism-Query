@@ -170,7 +170,12 @@ def search_with_retry(provider: SearchProvider, request: SearchRequest,
     result: ProviderResult | None = None
     last_err = ""
     for attempt in range(retries + 1):
-        result = provider.search(request)
+        try:
+            result = provider.search(request)
+        except OSError as exc:
+            # 一些 Provider 会抛出网络异常而不是返回结果；仍要走统一的失败计数与换源。
+            result = ProviderResult(provider=name, query=request.query,
+                                    raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
         err = error_of(result)
         if not err:
             _record_success(name)

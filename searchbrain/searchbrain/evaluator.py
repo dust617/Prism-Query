@@ -5,14 +5,20 @@ confidence 综合：证据数量、来源类型多样性、是否有直接答案
 """
 from __future__ import annotations
 
+import re
+
+from .evidence import _THIN_PAGE
 from .models import Evidence, ProviderResult, SearchLevel
 from .policy import domain_credibility
+
+_UNCERTAIN_ANSWER = re.compile(r"无法确定|资料不足|明显矛盾|互相矛盾")
+_FORUM_ANSWER = re.compile(r"发表于|【摘要】|楼主")
 
 
 def compute_confidence(query: str, evidences: list[Evidence],
                        results: list[ProviderResult],
                        level: SearchLevel, searched: bool) -> float:
-    if not searched:
+    if not searched or (not evidences and not any(r.answer for r in results)):
         return 0.0
     conf = 0.30  # 基础分（确实搜了）
     n = len(evidences)
@@ -35,3 +41,18 @@ def compute_confidence(query: str, evidences: list[Evidence],
         if creds:
             conf += min(0.05, sum(creds) / len(creds) * 0.05)
     return round(min(1.0, conf), 2)
+
+
+def adjust_confidence(confidence: float, answer: str | None,
+                      evidences: list[Evidence]) -> float:
+    """壳页占多数，或答案自己承认不够/矛盾时，不许把置信度顶到接近 1。"""
+    conf = confidence
+    if evidences:
+        thin = sum(1 for e in evidences if _THIN_PAGE.search(f"{e.title} {e.snippet}"))
+        if thin / len(evidences) >= 0.5:
+            conf = min(conf, 0.55)
+    if answer and _UNCERTAIN_ANSWER.search(answer):
+        conf = min(conf, 0.45)
+    if answer and _FORUM_ANSWER.search(answer):
+        conf = min(conf, 0.55)
+    return round(conf, 2)
