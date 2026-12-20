@@ -11,6 +11,7 @@ import urllib.request
 
 from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
+from ..timing import timeout
 from .base import SearchProvider
 
 _URL = "https://open.bigmodel.cn/api/paas/v4/web_search"
@@ -59,7 +60,7 @@ class GLMProvider(SearchProvider):
             headers={**_HEADERS, "Authorization": f"Bearer {self._key}"},
             method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=_search_timeout()) as r:
+            with urllib.request.urlopen(req, timeout=timeout(_search_timeout())) as r:
                 data = json.loads(r.read().decode())
         except Exception as exc:  # 网络/限流等，向上带上下文
             return ProviderResult(provider=self.name, query=request.query,

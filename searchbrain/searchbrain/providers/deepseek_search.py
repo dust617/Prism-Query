@@ -22,6 +22,7 @@ import urllib.request
 
 from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
+from ..timing import timeout
 from .base import SearchProvider
 
 _SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
@@ -87,7 +88,7 @@ class DeepSeekSearchProvider(SearchProvider):
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {self._key}"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=timeout(8)) as r:
                 data = json.loads(r.read().decode())
         except urllib.error.HTTPError as exc:
             try:
@@ -150,7 +151,7 @@ def fetch_markdown(url: str, max_chars: int = 4000) -> tuple[str, str]:
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {key}"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout(10)) as r:
             data = json.loads(r.read().decode())
     except Exception:
         return "", ""

@@ -36,7 +36,7 @@ _NEWS = re.compile(
 def classify_intent(query):
     """判断问题最偏向哪种来源。"""
     q = query.lower()
-    if re.search(r"优先\s*(?:官方文档|官网)|只看\s*(?:官方文档|官网)|\bofficial\s+(?:docs|documentation|website)\b", q):
+    if re.search(r"官方文档|官网|官方网站|\bofficial\s+(?:docs|documentation|website|site)\b", q):
         return "official"
     # 技术/代码/开源类优先（GitHub issues 等不应算"体验"类）
     if re.search(r"(?<!\w)--[a-z][a-z0-9_-]+\b", q):
@@ -44,19 +44,19 @@ def classify_intent(query):
     if re.search(r"github|gitlab|开源|代码|源码|框架|electron|tauri|react|vue|"
                  r"sdk|library|dependency|npm|pip|stackoverflow|技术栈|活跃度|stars|项目仓库", q):
         return "technical"
+    if re.search(r"最新(?:稳定)?版本?|latest (?:stable )?version\b|lts release schedule", q):
+        return "official"
     if re.search(r"体验|稳定性|口碑|评价|好用吗|好用不|好用么|好不好用|怎么样|稳不稳|坑|问题|bug|反馈|"
                  r"experience|stable|reliable|review|issues|bug", q):
         return "experience"
     if re.search(r"舆情|怎么看|讨论|争议|社区|x上|twitter|reddit|论坛|"
                  r"opinion|discuss|sentiment|social", q):
         return "social"
-    if re.search(r"最新(?:稳定)?版本?|latest (?:stable )?version\b", q):
-        return "official"
     if re.search(r"新闻|最新.*发布|宣布|推出|行情|动态|news|release|not[ií]cias|"
                  r"announce|trend", q):
         return "news"
     if re.search(r"官方|api|mcp|文档|docs|接口|参数|价格|多少钱|单价|支持|规格|"
-                 r"\bofficial\b|\bdocumentation\b|spec|how much|price|support|能不能|好不好|收费标准", q):
+                 r"\bofficial\b|\bdocumentation\b|spec|how much|price|pricing|rate limits?|support|能不能|好不好|收费标准", q):
         return "official"
     return "general"
 

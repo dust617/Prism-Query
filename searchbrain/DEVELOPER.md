@@ -57,7 +57,7 @@ searchbrain/
 
 核心代码无需修改——Router 会自动按能力路由，Evidence 层会自动归一化。
 
-## 已接入 Provider（8 个，按需路由）
+## 主要 Provider 与路由
 
 | Provider | 能力 | 定位 | key 来源 |
 |---|---|---|---|
@@ -65,12 +65,17 @@ searchbrain/
 | Perplexity | search_web/research/answer/global | 国外问答主力 | OPENROUTER_API_KEY |
 | Tavily | search_web/answer/global/cheap | SERP 补充 | TAVILY_API_KEY |
 | AnySearch | search_web/global/cheap | 全文搜索(区域感知) | ANYSEARCH_API_KEY |
-| Exa | search_web/fetch_url/research/global | 语义/项目/报告 | EXA_API_KEY |
+| Keenable Pro | search_web/zh/global | 日常检索、原生域名与日期过滤 | 公共 REST |
+| Parallel Fast | search_web/global | 官方资料、补搜 | 匿名 MCP |
+| Exa | search_web/search_code/global | 语义/项目/报告 | 托管 MCP；可选 EXA_API_KEY |
+| Google News / DuckDuckGo | search_web | 多语新闻 / 通用备用 | 免 Key |
 | Firecrawl | fetch_url/extract/crawl/search | 网页理解层 | FIRECRAWL_API_KEY |
 | DeepSeek | search_web/research/answer/zh | 深度/改写(自动多查询) | auth.json(deepseek) |
 | Doubao 豆包 | search_web/research/answer/zh/global | 中文深度补充(模型自动搜) | ARK_API_KEY+DOUBAO_MODEL |
 
-- Router 按 语言(zh/global) + 能力匹配 + 成本 选源；中文问题走 GLM/DeepSeek/Doubao，英文走 Perplexity/Tavily/Exa
+- `router.rank_candidates()` 同时服务正常调用与 `python bench_scores.py`。先排除已用源和冷却源，再看手动偏好、原生过滤支持、优先免费源、专项匹配、通用候选、备用源。同档按语言、适配、速度、成本排序。手动偏好仍遵守冷却和过滤限制。
+- `max_queries` 约束搜索尝试，失败和缓存命中都占一次。S1–S4 的初始/最高次数分别为 1/3、2/4、4/8、8/12。只有存在缺口、失败或尚未完成的对象才扩大预算。相同查询连续三次无匹配就停止补搜。
+- 搜索请求按剩余时间和单源上限缩短网络超时。`SEARCHBRAIN_TOTAL_TIMEOUT_S` 是协作式时间预算，DNS、系统网络栈和正在进行的读取可能超时返回。显式费用上限按已返回的搜索估算累计判断，不能用于保证账单上限。
 - 新增 Provider 只需：实现 `providers/base.py` 的 `SearchProvider` + 在 `register.py` 注册（key 自动检测）
 - 凭据统一放 `.searchbrain-credentials.env`（不入仓库）；智谱/DeepSeek 从 `~/.pi/agent/auth.json` 读取
 
@@ -101,7 +106,7 @@ python -m searchbrain.http_server
 
 相同 query+provider 短时间内重复搜索会复用上次结果（默认 TTL 600s），省 token 省时。
 
-- 只缓存"非时效"问题；命中 `trigger.is_time_sensitive`（价格/最新/舆情/版本等）一律不缓存
+- 命中 `trigger.is_time_sensitive`（价格/最新/舆情/版本等）时使用短 TTL（默认 60 秒，`SEARCHBRAIN_CACHE_TTL_FRESH` 可调）。带 `domains`、`exclude_domains` 或 `freshness_days` 的请求跳过缓存，返回前再次过滤；日期不可核对的页面不进限时结果。
 - 命中后 estimated_cost 归零、token 剔除，避免用量日志重复计费
 - `SEARCHBRAIN_CACHE_TTL` 调 TTL（秒）；`SEARCHBRAIN_DISABLE_CACHE=1` 关闭；
   目录默认 `~/.searchbrain/cache`（`SEARCHBRAIN_CACHE_DIR` 可覆盖）

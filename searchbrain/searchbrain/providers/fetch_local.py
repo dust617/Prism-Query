@@ -16,6 +16,7 @@ import urllib.request
 from html.parser import HTMLParser
 
 from ..config import get_key
+from ..timing import timeout
 
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
@@ -131,32 +132,29 @@ def _ssrf_blocked(url: str) -> str | None:
     return None
 
 
+class _CheckRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _ssrf_blocked(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    max_redirections = _MAX_REDIRECTS
+
+
 def _http_get(url: str) -> bytes | None:
-    """SSRF 防护下的本地直抓（重定向逐跳校验 + 大小上限）。返回 None 表示失败。"""
-    current = url
-    for _ in range(_MAX_REDIRECTS + 1):
-        blocked = _ssrf_blocked(current)
-        if blocked:
-            return None
-        req = urllib.request.Request(
-            current, headers={"User-Agent": _UA,
-                              "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
-        try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
-                if r.status in (301, 302, 303, 307, 308):
-                    loc = r.headers.get("Location")
-                    if not loc:
-                        return None
-                    current = urllib.parse.urljoin(current, loc)
-                    continue
-                data = r.read(_MAX_BYTES + 1)
-                if len(data) > _MAX_BYTES:
-                    return None
-                return data
-        except (urllib.error.HTTPError, urllib.error.URLError,
-                socket.timeout, TimeoutError, OSError):
-            return None
-    return None
+    """本地直抓，初始 URL 和跳转均需校验。"""
+    if _ssrf_blocked(url):
+        return None
+    req = urllib.request.Request(
+        url, headers={"User-Agent": _UA,
+                      "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
+    try:
+        opener = urllib.request.build_opener(_CheckRedirect())
+        with opener.open(req, timeout=timeout(_TIMEOUT)) as r:
+            data = r.read(_MAX_BYTES + 1)
+            return data if len(data) <= _MAX_BYTES else None
+    except (OSError, ValueError):
+        return None
 
 
 def _jina_reader(url: str, max_chars: int) -> str:
@@ -170,7 +168,7 @@ def _jina_reader(url: str, max_chars: int) -> str:
     req = urllib.request.Request(
         f"https://r.jina.ai/{url}", headers={"User-Agent": _UA})
     try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout(_TIMEOUT)) as r:
             body = r.read(_MAX_BYTES + 1)
         if len(body) > _MAX_BYTES:
             return ""
@@ -196,6 +194,9 @@ def fetch_web(url: str, max_chars: int = 2000) -> tuple[str, str]:
                 return text, "local"
         except Exception:
             pass
+    # 不把本地拦截的地址转交给远端服务。
+    if _ssrf_blocked(url):
+        return "", ""
     # 本地失败/太短 → DeepSeek Fetch（同 Key，成功才计费，远端渲染优先）
     key = get_key("DEEPSEEK_API_KEY")
     if key:

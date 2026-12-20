@@ -39,6 +39,7 @@ def _score(regex: re.Pattern, text: str) -> float:
 
 
 def compute_depth_score(query: str) -> float:
+    query = query.lower()
     dims = {
         "coverage": _score(_COVERAGE, query),
         "conflict": _score(_CONFLICT, query),
@@ -76,13 +77,13 @@ def decide_level(need_score: float, depth_score: float,
     return _MODE_LEVEL.get(mode, SearchLevel.S2)
 
 
-# 各深度的预算上限 (initial_queries, max_queries, max_rounds)
+# 各深度的预算上限 (initial_queries, max_queries)
 # initial 是首次放宽的预算；max 是动态升级后的上限（防止失控）
 _LEVEL_BUDGET = {
-    SearchLevel.S1: (1, 3, 2),
-    SearchLevel.S2: (2, 4, 2),
-    SearchLevel.S3: (4, 8, 3),
-    SearchLevel.S4: (8, 12, 4),
+    SearchLevel.S1: (1, 3),
+    SearchLevel.S2: (2, 4),
+    SearchLevel.S3: (4, 8),
+    SearchLevel.S4: (8, 12),
 }
 
 
@@ -96,37 +97,28 @@ class Budget:
 
     def __init__(self, level: SearchLevel, max_cost: float | None = None,
                  max_queries: int | None = None):
-        q, qmax, r = _LEVEL_BUDGET.get(level, (2, 4, 2))
+        q, qmax = _LEVEL_BUDGET.get(level, (2, 4))
         self.level = level
         self.max_queries = qmax if max_queries is None else min(qmax, max(0, max_queries))
         self.initial_queries = min(q, self.max_queries)
         self.max_cost = max_cost if max_cost is not None else 0.20
         self.used_queries = 0
         self.used_cost = 0.0
-        self.round = 0
-        self.max_rounds = r
         self.escalated = False
 
     @property
     def can_continue(self) -> bool:
-        return (self.used_queries < self.initial_queries
-                and self.used_cost < self.max_cost
-                and self.round < self.max_rounds)
+        return self.used_queries < self.initial_queries and self.used_cost < self.max_cost
 
     def can_escalate(self) -> bool:
         """是否还能动态升级（预算还没到绝对上限）。"""
-        return (self.used_queries < self.max_queries
-                and self.used_cost < self.max_cost
-                and self.round < self.max_rounds)
+        return self.used_queries < self.max_queries and self.used_cost < self.max_cost
 
     def escalate(self) -> None:
         """动态升级：放宽初始预算到绝对值上限（如 S1→S2/S3 的量）。"""
         self.initial_queries = self.max_queries
-        # 轮次上限同步放宽到查询上限，避免轮次先卡死
-        self.max_rounds = max(self.max_rounds, self.max_queries)
         self.escalated = True
 
     def consume(self, queries: int = 1, cost: float = 0.0) -> None:
         self.used_queries += queries
         self.used_cost += cost
-        self.round += 1

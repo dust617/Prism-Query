@@ -10,12 +10,14 @@ import re
 import urllib.request
 
 from .models import Evidence
+from .timing import timeout
 
 _NODE = re.compile(r"node\.?js", re.I)
-_PYTHON = re.compile(r"\bpython\b", re.I)
+_PYTHON = re.compile(r"(?<![A-Za-z0-9_])python(?![A-Za-z0-9_])", re.I)
 _LTS = re.compile(r"\blts\b|长期支持", re.I)
 _VERSION = re.compile(r"版本|最新版|稳定版|长期支持|\b(?:version|release|stable|lts)\b", re.I)
-_OTHER_TASK = re.compile(r"怎么|如何|安装|支持哪些|兼容|对比|比较|\b(?:how to|install|compatib\w*|compare)\b", re.I)
+_OTHER_TASK = re.compile(r"怎么|如何|安装|支持哪些|兼容|对比|比较|计划|时间表|生命周期|特性|更新日志|"
+                         r"\b(?:how to|install|compatib\w*|compare|schedule|roadmap|changelog|release notes|eol)\b", re.I)
 _PRE = re.compile(r"(?:alpha|beta|rc)\b", re.I)
 _PY_VER = re.compile(r"Python (\d+\.\d+\.\d+)(rc|a|b)?", re.I)
 _PRE_LINE = re.compile(r"(\d+\.\d+)\s+pre-release", re.I)
@@ -55,7 +57,7 @@ def lookup_official_release(query: str, fetch=None):
 def _fetch(url: str) -> str | None:
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "*/*"})
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=timeout(5)) as resp:
             data = resp.read(2_000_000)
     except Exception:
         return None

@@ -119,17 +119,25 @@ def _parse_subqueries(text: str, original: str) -> list[SubQuery] | None:
     except json.JSONDecodeError:
         return None
     out: list[SubQuery] = []
-    for s in data.get("sub_queries") or []:
+    rows = data.get("sub_queries")
+    if not isinstance(rows, list):
+        return None
+    seen = {original.strip().casefold()}
+    for s in rows:
         if not isinstance(s, dict):
             continue
-        q = (s.get("query") or "").strip()
-        if not q or q == original:
+        q = s.get("query")
+        if not isinstance(q, str) or not q.strip() or q.strip().casefold() in seen:
             continue
+        q = q.strip()
+        seen.add(q.casefold())
         st = str(s.get("source_type", "web")).strip().lower()
         if st not in ("official", "community", "social", "news", "technical",
                       "web"):
             st = "web"
         out.append(SubQuery(text=q, source_type=st))
+        if len(out) == 4:
+            break
     return out if len(out) >= 2 else None
 
 

@@ -96,7 +96,7 @@ def arbitrate(query: str) -> bool | None:
     if verdict is None:
         text = llm.call(f"用户问题: {key}\n{_PROMPT_TAIL}",
                         system=_SYSTEM, max_tokens=120, temperature=0.0,
-                        timeout=10)
+                        timeout=3, budget_s=3)
         verdict = _parse_verdict(text or "")
     if verdict is not None:
         if len(_MEMO) >= _MEMO_MAX:

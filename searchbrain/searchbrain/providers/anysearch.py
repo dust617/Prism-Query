@@ -11,6 +11,7 @@ import urllib.request
 
 from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
+from ..timing import timeout
 from .base import SearchProvider
 
 _URL = "https://api.anysearch.com/v1/search"
@@ -40,7 +41,7 @@ class AnySearchProvider(SearchProvider):
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {self._key}"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=timeout(10)) as r:
                 data = json.loads(r.read().decode())
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,

@@ -17,6 +17,7 @@ import urllib.request
 
 from ..config import resolve_openai_auth
 from ..models import ProviderResult, SearchItem, SearchRequest
+from ..timing import timeout
 from .base import SearchProvider
 
 _SEARCH_TIMEOUT = 90
@@ -102,6 +103,8 @@ class OpenAIProvider(SearchProvider):
                     self._extra_headers["chatgpt-account-id"] = acc
                 self._extra_headers["originator"] = "searchbrain"
         else:
+            self.billing = "per_search"
+            self.capabilities = self.capabilities - {"free"}
             gateway = os.environ.get("OPENAI_RESPONSES_URL") or None
             self._url = gateway or _OPENAI_URL
             self._extra_headers = {}
@@ -155,8 +158,9 @@ class OpenAIProvider(SearchProvider):
     def _stream(req: urllib.request.Request) -> list[dict]:
         items: list[dict] = []
         done: dict | None = None
-        with urllib.request.urlopen(req, timeout=_SEARCH_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout(_SEARCH_TIMEOUT)) as r:
             for raw in r:
+                timeout(_SEARCH_TIMEOUT)
                 line = raw.decode("utf-8", "ignore").strip()
                 if not line.startswith("data: "):
                     continue

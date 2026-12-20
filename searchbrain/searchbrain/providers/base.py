@@ -155,7 +155,7 @@ def search_with_retry(provider: SearchProvider, request: SearchRequest,
     """调用 Provider 并做指数退避重试 + 熔断。
 
     - 熔断打开 → 直接返回错误结果，不再发起无谓请求。
-    - 瞬时错误（429/5xx/超时/连接重置等）仅在 Provider 明确 `retry_safe` 时退避重试。
+    - 限流时立即冷却；5xx/超时/连接重置等仅在 Provider 明确 `retry_safe` 时退避重试。
     - 认证错误（401/403）→ 立即熔断（更久冷却），重试无意义。
     - 连续达到 BREAK_FAILS 次失败 → 打开熔断，避免对限流源反复轰炸。
     """
@@ -181,6 +181,15 @@ def search_with_retry(provider: SearchProvider, request: SearchRequest,
             _record_success(name)
             return result
         last_err = err
+        # 公共搜索池明确给出限流窗口时，直接换源，避免连续消耗查询预算。
+        retry_after = (result.raw_metadata.get("retry_after_s")
+                       if isinstance(result.raw_metadata, dict) else None)
+        if isinstance(retry_after, int) and retry_after > 0:
+            _record_failure(name, err, open_now=True, cooldown=min(retry_after, 86400))
+            return result
+        if "429" in err or "rate limit" in err.lower():
+            _record_failure(name, err, open_now=True)
+            return result
         # 认证/权限错误：不重试，立即熔断（等待凭据修复）
         if _is_auth(err):
             _record_failure(name, err, open_now=True, cooldown=AUTH_COOLDOWN)

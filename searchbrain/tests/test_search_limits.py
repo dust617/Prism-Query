@@ -70,8 +70,8 @@ with patch('pathlib.Path.read_text', side_effect=AssertionError('unexpected cred
     register.load_providers()
     assert config.resolve_openai_auth() is None
     assert config.get_key('EXA_API_KEY') is None
-    assert {p.name for p in base.available()} == {'exa', 'ddg', 'gnews'}
-    assert base.get('exa').billing == 'free'
+    assert {p.name for p in base.available()} == {'exa', 'ddg', 'gnews', 'keenable', 'parallel'}
+    assert all(p.billing == 'free' for p in base.available())
 """
         subprocess.run([sys.executable, "-c", source], env=env, check=True, timeout=10,
                        cwd=Path(__file__).resolve().parent.parent)

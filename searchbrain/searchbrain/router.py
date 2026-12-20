@@ -87,14 +87,13 @@ _BILLING_BONUS_FOLLOWUP_SPEED = {"free": 1, "quota": 1, "per_search": -1}
 # 计费形态的兜底排序（同分同成本档时用）：额度/免费 > 按次现金。
 _BILLING_RANK = {"free": 2, "quota": 1, "per_search": 0}
 
-# 真实质量抽样后的场景适配分。这里只表达“谁更适合先查”，不把免费额度
-# 当成永久零成本：官方/价格题优先能稳定命中官方域名的 raw-search Provider；
-# 中文综合/深度题仍由火山模型搜索负责。未列出的 Provider 不加分。
-# 2026-10-19 全渠道复测：deepseek_search（官方 /v1/tools/search）在中英文
-# 官方题上均 390~410ms 命中官方域并自带长摘要，是当前首选。
+# 免账户搜索里，日常优先低延迟的 Keenable，官方/技术题优先 Exa 和 Parallel。
+# 三者都能返回带 URL 的片段，可以为技术、体验题收集证据，不冒充问答模型。
+_PUBLIC_WEB = {"keenable", "parallel", "exa_mcp", "exa"}
 _INTENT_PROVIDER_BONUS = {
     "official": {
-        "deepseek_search": 12,
+        "parallel": 8,
+        "deepseek_search": 4,
         "exa": 10,
         "firecrawl": 7,
         "anysearch": 6,
@@ -111,10 +110,9 @@ _INTENT_PROVIDER_BONUS = {
         "deepseek_volc": -1,
         "doubao": -1,
     },
-    "technical": {"exa": 7, "deepseek_search": 6, "firecrawl": 5,
+    "technical": {"exa": 7, "parallel": 5, "deepseek_search": 6, "firecrawl": 5,
                   "anysearch": 3},
-    "news": {"deepseek_search": 6, "exa": 3, "anysearch": 2},
-    "general": {"deepseek_search": 5},
+    "news": {"gnews": 4, "deepseek_search": 3, "exa": 3, "anysearch": 2},
 }
 
 
@@ -195,19 +193,14 @@ def score_candidate(provider, *, intent: str, cap: str, is_zh: bool,
             getattr(p, "evidence_mode", "urls") == "answer_only":
         s -= 4
     # 场景质量：官方价格/政策与技术资料优先实测命中官方域更稳定的源。
-    s += _INTENT_PROVIDER_BONUS.get(intent, {}).get(p.name, 0)
-    # 用户手动指定
-    if request.provider_hint and p.name == request.provider_hint:
-        s += 10
+    name = "exa" if p.name == "exa_mcp" else p.name
+    s += _INTENT_PROVIDER_BONUS.get(intent, {}).get(name, 0)
     return s
 
 
-def choose(query: str, used: set[str], level: SearchLevel,
-           request: SearchRequest) -> str | None:
-    """选下一个 Provider 名（capability 匹配 → 语言匹配 → 成本/速度）。
-
-    返回 None 表示没有可用候选（应该停止）。
-    """
+def rank_candidates(query: str, used: set[str], level: SearchLevel,
+                    request: SearchRequest) -> list[tuple[str, int, float]]:
+    """按优先级、适配分、成本排序；诊断和正式路由共用候选及并列规则。"""
     intent = classify_intent(query)
     cap = _INTENT_CAP.get(intent, "search_web")
     is_zh = bool(_ZH.search(query))
@@ -224,34 +217,42 @@ def choose(query: str, used: set[str], level: SearchLevel,
     # 0) 过滤熔断中的 Provider（避免反复戳被限流/失效的源）
     # RSS 不是通用网页检索。低成本/快不该把通用题或官方查证带到新闻转载；
     # 保留新闻以及葡语/西语本地资料的既有路由。
-    avail = [p for p in available() if not is_open(p.name)
+    avail = [p for p in available() if p.name not in used and not is_open(p.name)
              and (p.name != "gnews" or intent == "news" or is_pt or is_es
-                  or request.provider_hint == p.name)]
-    # 1) 先找"最适合"的：支持所需能力的 Provider
-    candidates = [p for p in avail
-                  if cap in p.capabilities and p.name not in used]
-    # 2) 退化：没有专项能力时退到通用网页搜索
-    if not candidates:
-        candidates = [p for p in avail
-                      if "search_web" in p.capabilities and p.name not in used]
-    if not candidates:
-        return None
-
-    # 3) Best-fit + Cost/Speed-aware 打分。
-    # 并列时依次看：成本档（便宜的先上）→ 计费形态（额度/免费优于按次现金）
-    # → 最后才让先注册的胜出。2026-10-24：原来纯靠注册顺序破并列，
-    # 导致最贵的现金渠道（exa $0.007、perplexity 走 OpenRouter）压过额度源。
-    best, best_key = None, None
+                   or request.provider_hint == p.name)]
+    ranked = []
     deep = level.value in _DEEP_NODES
-    for p in candidates:
+    for p in avail:
+        if cap not in p.capabilities and "search_web" not in p.capabilities:
+            continue
+        bill = getattr(p, "billing", "quota")
+        if request.freshness_days and bill == "free" and p.name in {"exa", "exa_mcp", "ddg"}:
+            continue  # 这些入口没有可核对的发布日期。
+        if request.provider_hint == p.name:
+            tier = 5
+        elif p.name == "keenable" and (request.domains or request.exclude_domains or request.freshness_days):
+            tier = 4  # 原生域名和时间过滤。
+        elif p.name == "ddg" or getattr(p, "latency_class", "") == "slow":
+            tier = 0
+        elif bill == "free" and (p.name in _PUBLIC_WEB or p.name == "gnews"):
+            tier = 3
+        elif cap in p.capabilities:
+            tier = 2
+        else:
+            tier = 1
         s = score_candidate(p, intent=intent, cap=cap, is_zh=is_zh,
                             has_proper_en=has_proper_en, level=level,
                             used=used, request=request,
                             is_pt=is_pt, is_es=is_es)
         cost_level = (getattr(p, "cost_level_deep", None) if deep else None) \
             or p.cost_level
-        key = (s, _COST_BONUS.get(cost_level, 1),
-               _BILLING_RANK.get(getattr(p, "billing", "quota"), 1))
-        if best_key is None or key > best_key:
-            best_key, best = key, p.name
-    return best
+        key = (tier, s, _COST_BONUS.get(cost_level, 1), _BILLING_RANK.get(bill, 1))
+        ranked.append((key, p.name))
+    ranked.sort(key=lambda row: row[0], reverse=True)
+    return [(name, key[0], key[1]) for key, name in ranked]
+
+
+def choose(query: str, used: set[str], level: SearchLevel,
+           request: SearchRequest) -> str | None:
+    ranked = rank_candidates(query, used, level, request)
+    return ranked[0][0] if ranked else None

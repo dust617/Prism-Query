@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -97,15 +98,13 @@ def get(provider: str, query: str, mode: str,
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        try:
-            p.unlink(missing_ok=True)  # 损坏文件视为失效，清理
-        except OSError:
-            pass
+        if time.time() - float(data["ts"]) > min(float(data["ttl"]), _ttl_for(query)):
+            return None
+        result = _from_dict(data["result"])
+        if result.provider != provider:
+            return None
+    except (ValueError, TypeError, AttributeError, KeyError, OSError):
         return None
-    if time.time() - float(data.get("ts", 0)) > float(data.get("ttl", _ttl_for(query))):
-        return None
-    result = _from_dict(data.get("result", {}))
     # 命中：本次没有新花费/新耗时，避免用量日志与 trace 重复统计
     result.estimated_cost = 0.0
     result.latency_ms = 0
@@ -124,15 +123,24 @@ def put(provider: str, query: str, mode: str, max_results: int,
         return
     if not result.items and not result.answer:
         return
+    temp = None
     try:
         _dir().mkdir(parents=True, exist_ok=True)
         payload = {"ts": time.time(), "ttl": _ttl_for(query),
                    "result": _to_dict(result)}
-        _path(_key(provider, query, mode, max_results)).write_text(
-            json.dumps(payload, ensure_ascii=False, default=str),
-            encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", dir=_dir(), delete=False, encoding="utf-8") as f:
+            temp = Path(f.name)
+            json.dump(payload, f, ensure_ascii=False, default=str)
+        temp.replace(_path(_key(provider, query, mode, max_results)))
+        temp = None
     except (OSError, TypeError, ValueError):
         pass  # 缓存失败不影响主流程
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def clear() -> int:

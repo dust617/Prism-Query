@@ -20,6 +20,7 @@ import time
 import urllib.request
 
 from .config import get_key
+from . import timing
 
 # 候选端点池：按"免费 → 便宜"排序。
 # 每个端点: (name, chat/completions URL, key_env, model_env, model_default)
@@ -90,14 +91,25 @@ def call(prompt: str, system: str = "", max_tokens: int = 600,
         cands.append((url, key, model))
     if not cands:
         return None
+    # 在线程启动前确定预算，子线程不会自动继承调用方的 ContextVar。
+    try:
+        timeout = timing.timeout(timeout if timeout is not None else _TIMEOUT)
+        if budget_s is not None:
+            timeout = min(timeout, budget_s)
+    except TimeoutError:
+        return None
+    if timeout <= 0:
+        return None
 
     if race and len(cands) > 1:
-        return _race(cands, system, prompt, max_tokens, temperature,
-                     timeout if timeout is not None else _TIMEOUT)
+        return _race(cands, system, prompt, max_tokens, temperature, timeout)
 
     started = time.monotonic()
     for url, key, model in cands:
-        per = timeout
+        try:
+            per = timing.timeout(timeout)
+        except TimeoutError:
+            break
         if budget_s is not None:
             left = budget_s - (time.monotonic() - started)
             if left <= 1.0:

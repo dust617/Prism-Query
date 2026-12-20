@@ -86,7 +86,8 @@ _STRONG = re.compile(
     r"优缺点|评测|测评|推荐|哪个好|哪个更|哪个适合|哪个更适合|选型|该选|"
     r"(分析|调研|研究|盘点|评估).{0,6}(市场|行业|格局|竞争|趋势|机会|电商|工具|产品|领域)|"
     r"(市场|行业|格局|竞争|趋势|机会).{0,4}(分析|调研|研究)|"
-    r"官方.{0,4}(定价|价格|文档|参数|限流|api|资费)|"
+    r"官网|官方网站|开放时间|营业时间|官方.{0,4}(定价|价格|文档|参数|限流|api|资费)|"
+    r"\bofficial (?:website|site|docs|documentation)\b|\brate limits?\b|"
     r"市场机会|市场前景|市场空间|跨境电商|出海|赛道|"
     r"活跃度|star数|stars|下载量|issues?多|"
     r"latest|price|pricing|version|release|review|sentiment|feedback|cost"
@@ -119,6 +120,7 @@ def compute_need_score(query: str) -> tuple[float, dict[str, float], float]:
     """
     # 比较维度：只有"比较 + 具体实体（API/工具/价格/版本等外部对象）"才高分；
     # 纯概念比较（如数据库一致性模型）模型知识足够，不应触发。
+    query = query.lower()
     comp_raw = _score(_COMPARISON, query)
     concrete = (_score(_VERIFIABLE, query) or _score(_FRESHNESS, query)
                 or _score(_SPECIFIC, query))
@@ -147,4 +149,4 @@ def is_time_sensitive(query: str) -> bool:
 
     命中新鲜度维度或强信号（价格/最新/舆情/版本等）即视为时效敏感。
     """
-    return bool(_FRESHNESS.search(query) or _STRONG.search(query))
+    return bool(_FRESHNESS.search(query.lower()) or _STRONG.search(query.lower()))

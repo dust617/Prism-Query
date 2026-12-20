@@ -86,7 +86,7 @@ def noul(state: str, instructions: str) -> float | None:
     memo_key = f"noul|{instructions}|{state}"
     if memo_key in _MEMO:
         return _MEMO[memo_key]  # type: ignore[return-value]
-    answers = decide(state, {"q": {"type": "noul", "instructions": instructions}})
+    answers = decide(state, {"q": {"type": "noul", "instructions": instructions}}, timeout=2)
     if not answers:
         return None
     raw = (answers.get("q") or {}).get("noul")

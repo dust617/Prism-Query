@@ -16,7 +16,7 @@ from .config import Defaults, normalize_search_bias
 from .depth import Budget, compute_depth_score, decide_level
 from .evaluator import adjust_confidence, compute_confidence
 from .evidence import (apply_source_policy, assess, blended_relevance, dedupe,
-                       detect_gap, normalize, presentation_factor)
+                       detect_gap, evidence_sources, filter_items, normalize, presentation_factor)
 from .gap_model import detect_gap_with_model
 from .models import (Evidence, InfoGap, ProviderResult, SearchLevel,
                      SearchMode, SearchRequest, SearchResponse, SearchTrace,
@@ -24,7 +24,9 @@ from .models import (Evidence, InfoGap, ProviderResult, SearchLevel,
 from .providers.base import available, get, is_failure, search_with_retry
 from .providers.register import load_providers
 from .planner import plan
+from .policy import classify_intent
 from .router import choose, choose_capability
+from . import timing
 from .trigger import compute_need_score
 from .trigger_model import arbitrate as _trigger_arbitrate
 from .official_release import lookup_official_release
@@ -177,11 +179,11 @@ def _synthesize_answer(query: str, evidences: list[Evidence],
     remain = deadline - time.monotonic()
     if remain < 3.0:
         return None
-    budget = min(12.0, remain)
+    budget = min(8.0, remain)
     try:
         text = _llm.call(_synth_prompt(query, evidences), system=_SYNTH_SYSTEM,
                          max_tokens=700, temperature=0.2,
-                         budget_s=budget, timeout=budget, race=True)
+                          budget_s=budget, timeout=min(4.0, budget))
     except Exception:
         return None
     text = (text or "").strip()
@@ -194,8 +196,12 @@ def _rank_evidence(query: str, evidences: list[Evidence]) -> list[Evidence]:
     词面重合和 Provider 分取较高者，避免 0.1 的语义分把标题原句命中压下去。
     权威度由 Source Policy 赋值。
     """
+    prefer_official = classify_intent(query) == "official"
+
     def _key(e: Evidence):
         base = 0.6 * blended_relevance(query, e) + 0.4 * e.authority
+        if prefer_official and e.source_type == "official_docs" and base >= 0.6:
+            base += 0.15
         return base * presentation_factor(query, e)
     return sorted(evidences, key=_key, reverse=True)
 
@@ -239,7 +245,7 @@ def _jev_rerank(query: str, evidences: list[Evidence],
         )
     try:
         scores = jev.score_many(f"用户问题：{query}", spec,
-                                timeout=_RERANK_TIMEOUT_S)
+                                timeout=timing.timeout(_RERANK_TIMEOUT_S))
     except Exception:
         return None
     if not scores:
@@ -270,6 +276,12 @@ def search(request: SearchRequest | str,
                                 max_cost=max_cost, max_queries=max_queries)
 
     trace = SearchTrace()
+    query_limit = request.max_queries if max_queries is None else max_queries
+    cost_limit = request.max_cost if max_cost is None else max_cost
+    if ((query_limit is not None and query_limit <= 0)
+            or (cost_limit is not None and cost_limit <= 0)):
+        trace.stop_reason = "budget_exhausted"
+        return SearchResponse(query=request.query, trace=trace)
     trace.depth_score = compute_depth_score(request.query)
 
     # 1) Decision Plane —— Trigger：该不该搜
@@ -310,25 +322,37 @@ def search(request: SearchRequest | str,
     _ensure_providers()
     level = decide_level(need_score, trace.depth_score, request.mode)
     trace.level = level.value
-    budget = Budget(level, request.max_cost if max_cost is None else max_cost,
-                    request.max_queries if max_queries is None else max_queries)
-    # 整轮墙钟上限：所有后续步骤（含补搜、读页、模型缺口、重排、答案合成）共享
-    deadline = time.monotonic() + _total_timeout(level)
+    budget = Budget(level, cost_limit, query_limit)
+    deadline = started + _total_timeout(level)
+    with timing.until(deadline):
+        return _execute(request, trace, budget, started, deadline)
+
+
+def _execute(request: SearchRequest, trace: SearchTrace, budget: Budget,
+             started: float, deadline: float) -> SearchResponse:
+    level = budget.level
 
     # 3) Execution + Evidence Plane 迭代
     results: list[ProviderResult] = []
     evidences: list[Evidence] = []
     used_by_query: dict[str, set[str]] = {}
+    misses: dict[str, int] = {}
     used_in_plan: set[str] = set()
     last_gap: InfoGap | None = None
     provider_failed = False
     model_gap_checked = False
     # Query Planner：复杂问题拆子查询，逐个搜索（保证每个对象都被覆盖）
-    pending: list[SubQuery] = plan(request.query, level)
+    pending = (plan(request.query, level) if budget.max_queries > 1
+               else [SubQuery(text=request.query)])
+    if len(pending) > budget.max_queries:
+        # 没有足够预算覆盖全部对象时，保留完整问题。
+        pending = [SubQuery(text=request.query)]
     pending_idx = 0
     trace.planned_subqueries = len(pending)
     exact = (request.exact or "").strip()
     needle = exact.casefold()
+    filtered = bool(request.domains or request.exclude_domains or request.freshness_days)
+    deep = level in (SearchLevel.S3, SearchLevel.S4)
     current_pref: str = ""  # 当前搜索子查询/缺口的来源偏好（影响证据权威度）
 
     while True:
@@ -338,7 +362,7 @@ def search(request: SearchRequest | str,
             break
         # 预算不足时：有明确缺口且预算可升级 → 动态升级；否则停止
         if not budget.can_continue:
-            if (last_gap or provider_failed) and budget.can_escalate():
+            if (last_gap or provider_failed or pending_idx < len(pending)) and budget.can_escalate():
                 budget.escalate()
             else:
                 trace.stop_reason = "budget_exhausted"
@@ -358,19 +382,23 @@ def search(request: SearchRequest | str,
         else:
             loop_query = request.query
             current_pref = ""
-        # 只剩不到 3s 时不再开新源：慢源单次就能吃掉 12s，开了也拿不全
-        if deadline - time.monotonic() < 3.0:
+        # 留出收尾时间。
+        if deadline - time.monotonic() < 1.0:
             trace.stop_reason = "time_budget"
             break
         if needle and needle not in loop_query.casefold():
             loop_query = f"{loop_query} {exact}"
         # Reuse a good engine for a different subject, but never repeat it for
         # the same query. max_queries still bounds the whole request.
-        used = used_by_query.setdefault(loop_query.strip().casefold(), set())
+        query_key = loop_query.strip().casefold()
+        used = used_by_query.setdefault(query_key, set())
         cap = choose_capability(loop_query)
         excluded = used | used_in_plan if not from_plan and len(pending) > 1 else used
         pname = choose(loop_query, excluded, level, request)
         if pname is None:
+            if from_plan and pending_idx + 1 < len(pending):
+                pending_idx += 1
+                continue
             trace.stop_reason = "no_more_providers"
             break
         used.add(pname)
@@ -380,39 +408,56 @@ def search(request: SearchRequest | str,
         if provider is None:
             continue
 
-        result = _cache.get(pname, loop_query, request.mode.value,
-                            request.max_results)
+        # 过滤条件改变上游查询，不能与普通搜索共享缓存；隔离 Exa 两种入口。
+        cache_name = ("exa_mcp" if pname == "exa" and getattr(provider, "billing", "") == "free"
+                      else pname)
+        result = None if filtered else _cache.get(
+            cache_name, loop_query, request.mode.value, request.max_results)
         if result is not None:
             trace.cache_hits += 1
+            result = replace(result, provider=pname)
         else:
             trace.attempted_providers.append(pname)
-            result = search_with_retry(provider, SearchRequest(
-                query=loop_query, mode=request.mode,
-                max_results=request.max_results,
-                provider_hint=request.provider_hint))
-            if not is_failure(result):
-                _cache.put(pname, loop_query, request.mode.value,
-                           request.max_results, result)
+            with timing.until(time.monotonic() + (12 if deep else 6)):
+                result = search_with_retry(provider, replace(request, query=loop_query))
+            if not filtered and not is_failure(result):
+                _cache.put(cache_name, loop_query, request.mode.value,
+                           request.max_results, replace(result, provider=cache_name))
         # 超时/失败也可能已消耗上游额度；计入路由预算，可在绝对上限内换源。
         budget.consume(1, result.estimated_cost)
         trace.estimated_cost += result.estimated_cost
         provider_failed = is_failure(result)
         if provider_failed:
             trace.failed_providers.append(pname)
+            if from_plan and budget.max_queries - budget.used_queries < len(pending) - pending_idx:
+                pending_idx += 1  # 给后续对象保留一次机会。
             continue
+        if pname in {"exa", "exa_mcp"} and result.items:
+            used.update(("exa", "exa_mcp"))  # 同次查证不重复调用同一家。
+            if from_plan:
+                used_in_plan.update(("exa", "exa_mcp"))
+        if filtered:
+            result = replace(result, items=filter_items(result.items, request), answer=None)
         if needle:
             result = replace(result, items=[it for it in result.items
                              if any(needle in value.casefold()
                                     for value in (it.title, it.snippet, it.url) if value)],
                              answer=None)
         new_evs = normalize(result)
+        if not new_evs and request.require_citations:
+            result = replace(result, answer=None)
+        if not new_evs and not result.answer:
+            misses[query_key] = misses.get(query_key, 0) + 1
         batch_id = trace.rounds + 1
         for e in new_evs:
             e.batch = batch_id
         if from_plan:
             if new_evs or result.answer:
                 trace.covered_subqueries += 1
-            pending_idx += 1
+            # 不能把无命中的对象当成已搜完。预算紧时仍给其余对象留一次机会。
+            if (new_evs or result.answer or misses.get(query_key, 0) >= 3
+                    or budget.max_queries - budget.used_queries < len(pending) - pending_idx):
+                pending_idx += 1
         results.append(result)
         trace.providers_used.append(pname)
         trace.capabilities_used.append(cap)
@@ -433,17 +478,37 @@ def search(request: SearchRequest | str,
         # 计划内的子查询还没搜完 → 继续（保证每个对象都被覆盖，不提前判足够）
         if pending_idx < len(pending):
             continue
+        if misses.get(query_key, 0) >= 3:
+            trace.stop_reason = "no_matching_evidence"
+            break
+        if deep and request.max_results < 2 and evidences:
+            trace.stop_reason = "result_limit"
+            break
         # 足够？→ 停止
-        if assess(request.query, evidences, results, level):
+        enough = assess(request.query, evidences, results, level) and bool(
+            evidences or not request.require_citations)
+        check_gap = (deep and not needle and Defaults.GAP_MODEL_ENABLED and not model_gap_checked
+                     and budget.can_escalate() and time.monotonic() < deadline - 3.0)
+        if enough and not (level == SearchLevel.S4 and check_gap):
             trace.stop_reason = "sufficient_information"
+            break
+        if not budget.can_escalate():
+            trace.stop_reason = "budget_exhausted"
             break
         # 不够 → 先规则找机械缺口
         last_gap = detect_gap(request.query, evidences, results, level, budget)
+        if not evidences and request.require_citations:
+            last_gap = InfoGap("缺少可引用的网页", importance=0.9)
+        # 读同一页无法增加来源数量。先用其他引擎交叉检索，不提前抓页或请求模型。
+        if last_gap and (not evidences or (deep and len(evidence_sources(evidences)) < 2)):
+            trace.last_gap = last_gap.to_dict()
+            continue
         # 读页闭环：S3/S4 且已有 URL 但 snippet 不足 → 抓 1-2 页补正文
-        if last_gap is not None and level in (SearchLevel.S3, SearchLevel.S4) \
+        if last_gap is not None and deep and not needle \
                 and budget.can_continue \
                 and time.monotonic() < deadline - 2.0:
-            fetched, fetched_any = _fetch_missing_pages(evidences, results)
+            with timing.until(time.monotonic() + 4):
+                fetched, fetched_any = _fetch_missing_pages(evidences, results)
             if fetched_any:
                 evidences = dedupe(evidences + fetched, request.max_results)
                 evidences = apply_source_policy(request.query, evidences)
@@ -451,9 +516,7 @@ def search(request: SearchRequest | str,
                     trace.stop_reason = "sufficient_information"
                     break
         # 深度档 + 模型启用 → 用模型判语义缺口（规则机械判断之外，决定"值不值得继续"）
-        if level in (SearchLevel.S3, SearchLevel.S4) \
-                and Defaults.GAP_MODEL_ENABLED and not model_gap_checked \
-                and time.monotonic() < deadline - 3.0:
+        if check_gap and time.monotonic() < deadline - 3.0:
             model_gap_checked = True
             model_gap = detect_gap_with_model(request.query, evidences, results)
             if model_gap is not None:
@@ -461,14 +524,15 @@ def search(request: SearchRequest | str,
         # 补搜价值判断：importance 达标 且 expected_value 达标（价值 > 成本）
         if last_gap is None or last_gap.importance < 0.5 \
                 or last_gap.expected_value < 0.5:
-            trace.stop_reason = "no_clear_gap"
+            trace.stop_reason = "sufficient_information" if enough else "no_clear_gap"
             break
         # 有缺口 → 记录并继续循环（预算不足时顶部决定 escalate）
         trace.last_gap = last_gap.to_dict()
 
     evidences = _rank_evidence(request.query, evidences)
     # 深度档可选用 Jev 做语义重排（失败/未启用时保持上面的排序）
-    reranked = _jev_rerank(request.query, evidences, level)
+    reranked = (_jev_rerank(request.query, evidences, level)
+                if time.monotonic() < deadline - 2 else None)
     if reranked is not None:
         evidences = reranked
     trace.searched = bool(trace.attempted_providers or results)
@@ -479,10 +543,10 @@ def search(request: SearchRequest | str,
     confidence = compute_confidence(request.query, evidences, results,
                                     level, trace.searched)
 
-    n_prov = len({r.provider for r in results if r.items or r.answer})
+    n_prov = len(evidence_sources(evidences))
     # 版本题先读官网清单。搜索摘要会把旧补丁和预发布混在一起。
     official = None
-    if not needle and time.monotonic() < deadline - 2.0:
+    if not needle and not filtered and time.monotonic() < deadline - 2.0:
         try:
             official = lookup_official_release(request.query)
         except Exception:
@@ -501,13 +565,11 @@ def search(request: SearchRequest | str,
         answer_source = "provider" if answer else ""
     mismatch = bool(answer) and _lang_mismatch(request.query, answer)
     # 该不该合成：没答案 → 要；答案是错语种 → 也要（换成本地语言重写）。
-    # S1 是"随手查"档（0.4s 量级），默认不合成；但若证据已经攒了不少
-    # （>=5 条）却一条答案都没有，那这一轮对用户就是白跑，宁可花 1~2s。
+    # 自动浅搜和经济档优先直接交回网页片段，避免免费搜索后每次都调用模型。
+    explicit_synth = os.environ.get("SEARCHBRAIN_SYNTH", "").lower() in ("1", "true", "on", "yes")
     want_synth = not needle and (not answer or mismatch) and len(evidences) >= 3 \
         and time.monotonic() < deadline - 3.0
-    if want_synth and (level != SearchLevel.S1 or mismatch
-                       or request.mode != SearchMode.AUTO
-                       or len(evidences) >= 5):
+    if want_synth and (deep or request.mode == SearchMode.BALANCED or explicit_synth):
         synth = _synthesize_answer(request.query, evidences, deadline)
         if synth:
             answer, answer_source = synth, "synthesized"

@@ -1,4 +1,4 @@
-"""Provider 统一注册：有 key 的注册收费源；免 key 源（Exa MCP/DDG）始终注册；OpenAI 凭据可解析才注册。"""
+"""Provider 统一注册：有 key 的注册收费源；免 key 源始终注册；OpenAI 凭据可解析才注册。"""
 from __future__ import annotations
 
 from ..config import get_key, openai_auth_usable, resolve_openai_auth
@@ -14,6 +14,7 @@ from .anysearch import AnySearchProvider
 from .doubao import VolcProvider
 from .ddg import DuckDuckGoProvider
 from .gnews import GoogleNewsProvider
+from .keyless_web import KeenableProvider, ParallelProvider
 from .openai import OpenAIProvider
 
 
@@ -21,8 +22,11 @@ def load_providers() -> None:
     """按可用 key / 可解析凭据注册 Provider。重复调用安全（覆盖同 name）。"""
     if get_key("ZHIPU_API_KEY"):
         register(GLMProvider())
-    # Exa：有 key 走官方 API，无 key 零配置走托管 MCP（始终可用）
-    register(ExaProvider())
+    # 已配 Key 时保留原 exa 路径，另外提供免 Key 的托管 MCP。
+    exa = ExaProvider()
+    register(exa)
+    if exa.billing == "per_search":
+        register(ExaProvider(public_only=True))
     if get_key("OPENROUTER_API_KEY"):
         register(PerplexityProvider())
     if get_key("FIRECRAWL_API_KEY"):
@@ -47,6 +51,8 @@ def load_providers() -> None:
                 name="deepseek_volc", model_env="DEEPSEEK_VOLC_MODEL",
                 capabilities={"search_web", "research", "answer_with_citations",
                               "zh", "global", "cheap", "free"}, cost_level="low"))
+    register(KeenableProvider())
+    register(ParallelProvider())
     # DuckDuckGo：keyless 免费英文兜底（始终可用）
     register(DuckDuckGoProvider())
     # Google News RSS：keyless 多语本地新闻源（pt-BR / es-419 / zh-CN / en-US）。

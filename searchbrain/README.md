@@ -29,21 +29,26 @@
 简单问题 1 次搜索就结束（S1）；复杂调研自动多源交叉验证（S3）；真正重要的研究才进入深度模式（S4）。内部五档深度（S0-S4），用户只需说 `auto`，废话少花。
 
 ### 🌍 多搜索源，各用所长 — *Route to the best search source*
-中文问题 → GLM；英文问答 → Perplexity/OpenAI(本机会话免 key)；语义检索/找报告 → Exa（无 key 零配置）；抓网页 → 本地 SSRF 安全抓取→Firecrawl→Jina*；SERP 补充 → Tavily；全文 → AnySearch；深度 → DeepSeek；中文深度 → 豆包；免费英文兜底 → DuckDuckGo（keyless）。**一次搜索只选最合适的一家，绝不"全都打一遍"。**
+日常检索优先 Keenable；查官网、技术文档和项目优先考虑免密钥 Exa、Parallel。Google News 用于新闻与葡语、西语资料。遇到限流、缺少证据或需要多源核对时，在预算内换源。DuckDuckGo 和耗时较长的模型搜索留作备用。
 
 > *Jina Reader（免 key JS 渲染兜底）默认关闭：设 `SEARCHBRAIN_ENABLE_JINA=1` 启用（部分网络被风控）。
 
 ### 💰 成本敏感，先便宜够用 — *Cost-aware, cheap-first*
-先在便宜够用的源上搜，只有发现明确信息缺口、并且补齐价值大于成本时，才升级到更强的源。**搜的是"最合适的"，不是"最贵的"。**
-有免费源就优先免费源：OpenAI 搜索优先复用本机已登录的 OpenAI 会话（不计费）；Exa 无 key 时零配置走托管 MCP 免费额度；DuckDuckGo 完全免 key。
+默认优先使用实测可用的免费入口，保留已配置的额度型和按量计费渠道。`SEARCHBRAIN_KEYLESS=1` 可只使用免密钥入口。`trace.cost` 记录渠道报告的估计搜索费用，未包含所有辅助模型、抓页等费用，实际计费以供应商账单为准。
+
+`economy` 和 `auto` 浅搜（S1/S2）默认直接返回网页证据和上游已有的答案，`answer` 可能为空。需要额外合成可选 `balanced`、`quality`、`deep`，或设 `SEARCHBRAIN_SYNTH=1`；设为 `0` 关闭合成。模型需要另行配置。`trace.multiple_evidence_providers` 表示至少两个不同搜索源贡献了去重后可用的网页，结论是否一致仍需核对。
 
 ### 🛡️ 结果带置信度 — *Results come with confidence*
 每个回答都带一个 0-1 的置信分，如实反映"信息够不够全、够不够权威"。Agent 能据此决定是否采信，而不是盲目相信。
 
 ### 🔓 免 key / 复用已有凭据 — *Zero-config sources*
 - **OpenAI 搜索**：优先复用本机已登录的 OpenAI 会话授权（开箱即用，无需单独配置 API Key）；无登录态时可用 `OPENAI_API_KEY`（官方付费）或 `OPENAI_RESPONSES_URL`（Responses 兼容网关）。
-- **Exa**：无 key 时零配置走托管 MCP 免费额度；配 `EXA_API_KEY` 走官方 API 不受限。
+- **Exa**：无 key 时 `exa` 走托管 MCP。配有 `EXA_API_KEY` 时优先使用 `exa_mcp`，`exa` 保留为按次计费的 API 入口。
 - **DuckDuckGo**：完全免 key。
+- **[Keenable Pro](https://keenable.ai/pricing)**：公共 REST 接口，每 IP 每小时 1,000 次，搜索与抓取共享。注册后的每月 10 万次属于独立账户额度。
+- **[Parallel Fast](https://parallel.ai/pricing)**：匿名 MCP，免费且动态限流。绑卡账户的每月 $5 属于另一套额度。
+
+这两个源只走匿名入口，不使用账户额度或自动切到付费接口。限流或请求失败时，SearchBrain 在剩余查询预算内按原规则换源；其他已配置的源可能收费。公共接口可能保留查询内容，请勿搜索私密数据。
 
 ### 🔌 MCP 即插即用 — *Plug-and-play via MCP*
 一个命令接入 Claude Code / Codex / OpenCode / 任何支持 MCP 的 Agent，只暴露一个 `search(query, mode)`。
@@ -58,7 +63,7 @@ curl -X POST http://127.0.0.1:8973/search -H 'Content-Type: application/json' \
 ```
 
 ### ⚡ 搜索缓存 — *Short-term cache*
-相同 query+provider 短时间内重复搜索直接复用上次结果（省 token/省时）。只缓存"非时效"问题；价格/最新/舆情类一律不缓存（避免陈旧）。默认 10 分钟，`SEARCHBRAIN_CACHE_TTL` 可调，`SEARCHBRAIN_DISABLE_CACHE=1` 关闭。
+相同查询、搜索源、模式和结果数可复用缓存。普通问题默认 600 秒，价格、版本等时效问题默认 60 秒，分别由 `SEARCHBRAIN_CACHE_TTL`、`SEARCHBRAIN_CACHE_TTL_FRESH` 调整；`SEARCHBRAIN_DISABLE_CACHE=1` 关闭。Python 请求指定域名或发布日期过滤时跳过缓存。
 
 ---
 
@@ -106,7 +111,7 @@ PYTHONIOENCODING=utf-8 python -m searchbrain "你的问题" --json
 python -m searchbrain.mcp_server
 ```
 
-OpenCode V2 可使用项目级 `mcp.servers.searchbrain`：stdio 命令 `python -X utf8 -m searchbrain.mcp_server`，`cwd` 指向含 `pyproject.toml` 的项目目录。建议试用时设 `SEARCHBRAIN_KEYLESS=1`：不读本机凭据文件或 OAuth 缓存，也不使用继承的 API key，仅注册 Exa 托管 MCP、DuckDuckGo 和 Google News。可再设 `SEARCHBRAIN_DISABLE_CACHE=1` 和 `SEARCHBRAIN_DISABLE_USAGE_LOG=1`，避免存本次查询。未启用免 key 时，既有客户端行为保持默认。
+OpenCode V2 可使用项目级 `mcp.servers.searchbrain`：stdio 命令 `python -X utf8 -m searchbrain.mcp_server`，`cwd` 指向含 `pyproject.toml` 的项目目录。建议试用时设 `SEARCHBRAIN_KEYLESS=1`：不读本机凭据文件或 OAuth 缓存，也不使用继承的 API key，仅注册 Exa 托管 MCP、Keenable、Parallel、DuckDuckGo 和 Google News。可再设 `SEARCHBRAIN_DISABLE_CACHE=1` 和 `SEARCHBRAIN_DISABLE_USAGE_LOG=1`，避免存本次查询。未启用免 key 时，既有客户端行为保持默认。
 
 MCP 可选 `max_queries`（1–12），只收紧档位预算；失败的渠道也占名额。`trace.attempted_providers` 包含失败的尝试，不含缓存。美元成本仍是估算，不是账单硬上限，也不包含所有模型辅助动作。
 
@@ -139,6 +144,8 @@ MCP 可选 `max_queries`（1–12），只收紧档位预算；失败的渠道�
 | **GLM 智谱** | 中文关键词搜索，便宜快速 | 中文/国内问题 |
 | **Perplexity** | 问答 + 逐条引用 | 英文综合、舆情 |
 | **Exa** | 语义检索，找"意思相近" | 项目/报告/竞品调研 |
+| **Keenable** | Pro 搜索，返回片段与发布日期（如有） | 中英文网页检索 |
+| **Parallel** | Fast 搜索，返回相关段落 | 网页查证和多源补搜 |
 | **DeepSeek** | 自动改写多查询 + 深度 | 复杂调研 |
 | **Tavily** | 独立 SERP，结构化 + answer | 网页结果补充 |
 | **AnySearch** | 全文正文，区域感知 | 中英文全文 |

@@ -7,10 +7,12 @@ import threading
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from searchbrain.http_server import create_server
+from searchbrain.models import SearchResponse
 
 
 class HTTPAPITests(unittest.TestCase):
@@ -65,6 +67,18 @@ class HTTPAPITests(unittest.TestCase):
     def test_search_missing_query_400(self) -> None:
         status, body = self._post("/search", {"mode": "auto"})
         self.assertEqual(status, 400)
+
+    def test_limit_and_exact_reach_orchestrator(self):
+        with patch("searchbrain.http_server.search", return_value=SearchResponse("q")) as search:
+            status, _ = self._post("/search", {"query": "q", "max_queries": 1, "exact": "--flag"})
+            self.assertEqual(status, 200)
+            req = search.call_args.args[0]
+            self.assertEqual((req.max_queries, req.exact), (1, "--flag"))
+
+    def test_invalid_search_budget_or_json_type_rejected(self):
+        for payload in ([], {"query": 12}, {"query": "q", "max_queries": 13},
+                        {"query": "q", "max_queries": True}, {"query": "q", "exact": []}):
+            self.assertEqual(self._post("/search", payload)[0], 400)
 
     def test_search_invalid_json_400(self) -> None:
         conn = HTTPConnection("127.0.0.1", self.port, timeout=10)

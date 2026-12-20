@@ -148,7 +148,7 @@ class SearchResponse:
     results: list[Evidence] = field(default_factory=list)  # 归一化后的证据层
     trace: SearchTrace = field(default_factory=SearchTrace)
     confidence: float = 0.0
-    cross_validated: bool = False   # 多源交叉验证（>=2 个 Provider 有 items 或 answer）
+    cross_validated: bool = False   # 至少两个不同搜索源留下了去重后的网页证据
 
     @property
     def sources(self) -> list[str]:
@@ -185,6 +185,8 @@ class SearchResponse:
                 "failed_providers": self.trace.failed_providers,
                 "planned_subqueries": self.trace.planned_subqueries,
                 "covered_subqueries": self.trace.covered_subqueries,
+                "answer_source": self.trace.answer_source,
+                "multiple_evidence_providers": self.cross_validated,
                 "cache_hits": self.trace.cache_hits,
                 "cost": round(self.trace.estimated_cost, 5),
                 "latency_ms": self.trace.latency_ms,

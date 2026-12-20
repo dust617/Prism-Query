@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 
 from ..models import ProviderResult, SearchItem, SearchRequest
+from ..timing import timeout
 from .base import SearchProvider
 
 _URL = "https://html.duckduckgo.com/html/"
@@ -49,7 +50,7 @@ class DuckDuckGoProvider(SearchProvider):
                      "Content-Type": "application/x-www-form-urlencoded"},
             method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=timeout(6)) as r:
                 page = r.read().decode("utf-8", "ignore")
                 status = r.status
         except Exception as exc:

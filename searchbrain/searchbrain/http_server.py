@@ -31,11 +31,18 @@ def _handler_payload(handler: BaseHTTPRequestHandler) -> dict | None:
         length = int(handler.headers.get("Content-Length", "0"))
     except ValueError:
         length = 0
+    if length > 32_768:
+        handler._send_json({"error": "request too large"}, 413)
+        return None
     if length <= 0:
         handler._send_json({"error": "empty body"}, 400)
         return None
     try:
-        return json.loads(handler.rfile.read(length).decode("utf-8"))
+        data = json.loads(handler.rfile.read(length).decode("utf-8"))
+        if not isinstance(data, dict):
+            handler._send_json({"error": "expected a JSON object"}, 400)
+            return None
+        return data
     except (json.JSONDecodeError, UnicodeDecodeError):
         handler._send_json({"error": "invalid json"}, 400)
         return None
@@ -62,20 +69,30 @@ class SearchBrainHandler(BaseHTTPRequestHandler):
         payload = _handler_payload(self)
         if payload is None:
             return
-        query = (payload.get("query") or "").strip()
-        if not query:
-            self._send_json({"error": "query is required"}, 400)
+        query = payload.get("query")
+        if not isinstance(query, str) or not query.strip() or len(query) > 1000:
+            self._send_json({"error": "query must contain 1-1000 characters"}, 400)
+            return
+        limit = payload.get("max_queries")
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 12):
+            self._send_json({"error": "max_queries must be an integer between 1 and 12"}, 400)
+            return
+        exact = payload.get("exact")
+        if exact is not None and (not isinstance(exact, str) or not exact.strip() or len(exact) > 160):
+            self._send_json({"error": "exact must contain 1-160 characters"}, 400)
             return
         mode_raw = payload.get("mode", "auto")
-        mode = SearchMode(mode_raw) if mode_raw in SearchMode._value2member_map_ \
-            else SearchMode.AUTO
+        if not isinstance(mode_raw, str) or mode_raw not in SearchMode._value2member_map_:
+            self._send_json({"error": "invalid mode"}, 400)
+            return
+        mode = SearchMode(mode_raw)
         bias = payload.get("search_bias")
         try:
-            request = SearchRequest(query=query, mode=mode, search_bias=bias)
+            request = SearchRequest(query=query.strip(), mode=mode, search_bias=bias,
+                                    max_queries=limit, exact=exact)
             resp = search(request)
-        except Exception as exc:  # 搜索内部异常不外泄细节，返回 500
-            self._send_json({"error": "search failed",
-                             "detail": str(exc)[:200]}, 500)
+        except Exception:
+            self._send_json({"error": "search failed"}, 500)
             return
         output = payload.get("output", "full")
         if output == "compact":

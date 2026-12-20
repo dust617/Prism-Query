@@ -14,6 +14,7 @@ import urllib.request
 
 from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
+from ..timing import timeout
 from .base import SearchProvider
 
 _SEARCH = "https://api.exa.ai/search"
@@ -38,8 +39,10 @@ class ExaProvider(SearchProvider):
     # anysearch。改成 high（+0）后，同分并列时让位给更便宜的源。
     latency_class = "medium"    # 实测 1.6~1.9s
 
-    def __init__(self):
-        self._key = get_key("EXA_API_KEY")
+    def __init__(self, *, public_only: bool = False):
+        self._key = None if public_only else get_key("EXA_API_KEY")
+        if public_only:
+            self.name = "exa_mcp"
         # 有 key 走官方按次计费（$7/1k）；无 key 走托管 MCP 免费额度。
         self.billing = "per_search" if self._key else "free"
         if not self._key:
@@ -54,6 +57,9 @@ class ExaProvider(SearchProvider):
                 "numResults": min(request.max_results, 10),
                 "type": "auto"}
         result = self._post(_SEARCH, body)
+        if result.get("error"):
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": result["error"]})
         items = []
         for r_ in result.get("results", []):
             items.append(SearchItem(
@@ -81,7 +87,7 @@ class ExaProvider(SearchProvider):
                      "User-Agent": _UA},
             method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=25) as r:
+            with urllib.request.urlopen(req, timeout=timeout(8)) as r:
                 raw = r.read().decode("utf-8", "ignore")
         except Exception as exc:
             msg = str(exc)
@@ -93,8 +99,10 @@ class ExaProvider(SearchProvider):
                                   raw_metadata={"error": msg[:200], "path": "mcp"})
         text = self._mcp_text(raw)
         if not text:
+            error = ("Exa MCP 429" if re.search(r"rate limit|too many requests|\b429\b", raw, re.I)
+                     else "Exa MCP 空响应")
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": "Exa MCP 空响应", "path": "mcp"})
+                                  raw_metadata={"error": error, "path": "mcp"})
         items = []
         for block in re.split(r"(?m)(?=^Title: )", text):
             m_t = re.match(r"^Title: (.+)", block)
@@ -158,7 +166,7 @@ class ExaProvider(SearchProvider):
             headers={"Content-Type": "application/json",
                      "x-api-key": self._key}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=timeout(30)) as r:
                 return json.loads(r.read().decode())
         except Exception as exc:
             return {"results": [], "error": str(exc)}

@@ -12,6 +12,7 @@ import urllib.request
 
 from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
+from ..timing import timeout
 from .base import SearchProvider
 
 _URL = "https://ark.cn-beijing.volces.com/api/v3/responses"
@@ -92,7 +93,7 @@ class VolcProvider(SearchProvider):
             # （未关思考时分别是 24~75s / 9.3s）。
             # 2026-10-24：30s 改成可配（默认 12s，见 _search_timeout），
             # 超时即交下一 Provider 兜底，不再让一次调用吃掉整个搜索预算。
-            with urllib.request.urlopen(req, timeout=_search_timeout()) as r:
+            with urllib.request.urlopen(req, timeout=timeout(_search_timeout())) as r:
                 data = json.loads(r.read().decode())
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,

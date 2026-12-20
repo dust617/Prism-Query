@@ -63,7 +63,21 @@ def _parse_gaps(text: str) -> list[dict]:
         return []
     if data.get("sufficient"):
         return []
-    return data.get("missing_information", []) or []
+    rows = data.get("missing_information")
+    if not isinstance(rows, list):
+        return []
+    valid = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            importance = float(row.get("importance", 0))
+            value = float(row.get("expected_value", 0.5))
+        except (ValueError, TypeError):
+            continue
+        if 0 <= importance <= 1 and 0.5 <= value <= 1:
+            valid.append(dict(row, importance=importance, expected_value=value))
+    return valid
 
 
 def detect_gap_with_model(query: str, evidences: list[Evidence],

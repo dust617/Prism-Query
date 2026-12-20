@@ -11,7 +11,7 @@ import re as _re
 from dataclasses import replace
 from urllib.parse import urlsplit
 
-from .models import Evidence, InfoGap, ProviderResult, SearchItem, SearchLevel
+from .models import Evidence, InfoGap, ProviderResult, SearchItem, SearchLevel, SearchRequest
 from .policy import _NEWS
 
 _OFFICIAL_HOSTS = (
@@ -19,7 +19,8 @@ _OFFICIAL_HOSTS = (
     "aws.amazon.com", "google.com", "microsoft.com", "firecrawl.dev", "exa.ai",
     "tavily.com", "python.org", "astral.sh", "tauri.app", "electronjs.org",
     "opencode.ai", "rust-lang.org", "kubernetes.io", "nodejs.org", "mozilla.org",
-    "w3.org", "voidtools.com",
+    "w3.org", "voidtools.com", "keenable.ai", "parallel.ai", "deepseek.com",
+    "artificialanalysis.ai",
 )
 
 
@@ -35,6 +36,27 @@ def _under(host: str, domains: tuple[str, ...]) -> bool:
     return any(host == d or host.endswith("." + d) for d in domains)
 
 
+def filter_items(items: list[SearchItem], request: SearchRequest) -> list[SearchItem]:
+    """统一校验上游结果。限时搜索只保留能核对发布日期的页面。"""
+    include = tuple(d.casefold().strip(". ") for d in request.domains)
+    exclude = tuple(d.casefold().strip(". ") for d in request.exclude_domains)
+    today = _dt.datetime.now(_dt.timezone.utc).date()
+    out = []
+    for item in items:
+        host = _web_host(item.url)
+        if not host or (include and not _under(host, include)) or _under(host, exclude):
+            continue
+        if request.freshness_days:
+            try:
+                date = _dt.date.fromisoformat(str(item.published_at)[:10])
+            except ValueError:
+                continue
+            if not 0 <= (today - date).days <= request.freshness_days:
+                continue
+        out.append(item)
+    return out
+
+
 def _source_type(url: str) -> str:
     # Google News 的跳转链接：域名是 news.google.com，会被下面的 google.com
     # 规则误判成 official_docs（2026-10-24 实测 gnews 条目全被标成官方文档，
@@ -42,7 +64,7 @@ def _source_type(url: str) -> str:
     host = _web_host(url)
     if _under(host, ("news.google.com",)):
         return "news"
-    if _under(host, _OFFICIAL_HOSTS) or host.endswith((".gov", ".gov.br", ".gov.uk", ".edu", ".mil")):
+    if _under(host, _OFFICIAL_HOSTS) or host.endswith((".gov", ".gov.cn", ".gov.br", ".gov.uk", ".edu", ".mil")):
         return "official_docs"
     if _under(host, ("x.com", "twitter.com", "weibo.com", "threads.net", "reddit.com", "t.me", "facebook.com")):
         return "social"
@@ -125,8 +147,8 @@ def dedupe(evidences: list[Evidence], max_items: int = 8) -> list[Evidence]:
         return []
     if len(by_src) == 1:
         return _fair_slice(next(iter(by_src.values())), max_items)
-    per_src = max(2, max_items // len(by_src))
-    taken = [(src, _fair_slice(items, per_src)) for src, items in by_src.items()]
+    # 轮转保证公平，稀疏来源没用完的名额可以由其他来源补足。
+    taken = [(src, _fair_slice(items, max_items)) for src, items in by_src.items()]
     out: list[Evidence] = []
     cursors = [0] * len(taken)
     while len(out) < max_items:
@@ -274,6 +296,12 @@ def presentation_factor(query: str, evidence: Evidence) -> float:
     return factor
 
 
+def evidence_sources(evidences: list[Evidence]) -> set[str]:
+    """只统计去重后实际留下的网页；同一家 API 和 MCP 算一次。"""
+    return {"exa" if e.provider == "exa_mcp" else e.provider for e in evidences
+            if e.provider and not _THIN_PAGE.search(f"{e.title} {e.snippet}")}
+
+
 def assess(query: str, evidences: list[Evidence],
            results: list[ProviderResult], level: SearchLevel) -> bool:
     """评估现有证据是否足够（覆盖 + 多搜索源 + 是否有答案）。
@@ -281,19 +309,20 @@ def assess(query: str, evidences: list[Evidence],
     返回 True 表示足够，可以停止。
     "多源"指不同 Provider（搜索源）交叉验证，而非仅 URL 来源类型。
     """
-    n = len(evidences)
-    # 来源数 = 有 items 或 有 answer 的 Provider（问答型也算交叉验证来源）
-    n_prov = len({r.provider for r in results if r.items or r.answer})
+    n = sum(not _THIN_PAGE.search(f"{e.title} {e.snippet}") for e in evidences)
+    n_prov = len(evidence_sources(evidences))
+    if evidences and not n:
+        return False
     has_ans = any(r.answer for r in results)
     if level == SearchLevel.S1:
         return n >= 1 or has_ans
     if level == SearchLevel.S2:
         return n >= 2 or has_ans
     if level == SearchLevel.S3:
-        # 2+ 来源交叉 + 有内容即可（问答型源只给 answer 不给条目，n 放宽到 2）
         return n >= 2 and n_prov >= 2
     if level == SearchLevel.S4:
-        return n >= 3 and n_prov >= 2 and has_ans
+        # 直接答案可以在收尾阶段合成，无需仅为取 answer 继续请求其他引擎。
+        return n >= 3 and n_prov >= 2
     return True
 
 
@@ -301,10 +330,12 @@ def detect_gap(query: str, evidences: list[Evidence],
                results: list[ProviderResult], level: SearchLevel,
                budget) -> InfoGap | None:
     """检测信息缺口。补搜必须对应明确缺口；没有缺口就停止。"""
-    n = len(evidences)
-    n_prov = len({r.provider for r in results if r.items or r.answer})
-    if n == 0 and not any(r.answer for r in results):
+    n = sum(not _THIN_PAGE.search(f"{e.title} {e.snippet}") for e in evidences)
+    n_prov = len(evidence_sources(evidences))
+    if n == 0 and (evidences or not any(r.answer for r in results)):
         return InfoGap("无任何结果，需要换源重试", importance=0.9)
+    if level == SearchLevel.S2 and n < 2 and not any(r.answer for r in results):
+        return InfoGap("可用网页不足两条", importance=0.6)
     # 多源档位但搜索源单一 → 需要交叉验证
     if level in (SearchLevel.S3, SearchLevel.S4) and n_prov < 2:
         return InfoGap("搜索源单一，需多源交叉验证",

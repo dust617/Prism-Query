@@ -23,6 +23,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 from ..models import ProviderResult, SearchItem, SearchRequest
+from ..timing import timeout
 from .base import SearchProvider
 
 _URL = "https://news.google.com/rss/search"
@@ -77,7 +78,7 @@ class GoogleNewsProvider(SearchProvider):
         req = urllib.request.Request(
             f"{_URL}?{qs}", headers={"User-Agent": _UA})
         try:
-            with urllib.request.urlopen(req, timeout=_timeout()) as r:
+            with urllib.request.urlopen(req, timeout=timeout(_timeout())) as r:
                 raw = r.read()
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
