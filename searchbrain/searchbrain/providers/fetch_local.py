@@ -14,8 +14,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
+from http.client import HTTPException
 
-from ..config import get_key
+from ..config import env_bool, get_key
 from ..timing import timeout
 
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -110,9 +111,11 @@ def _ssrf_blocked(url: str) -> str | None:
         return "invalid url"
     if parts.scheme not in ("http", "https"):
         return f"unsupported scheme: {parts.scheme}"
-    host = parts.hostname or ""
+    host = (parts.hostname or "").strip().rstrip(".").casefold()
     if not host:
         return "no host"
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return f"blocked local host: {host}"
     ips = _host_ips(host)
     if not ips:
         return "dns resolution failed"
@@ -141,9 +144,9 @@ class _CheckRedirect(urllib.request.HTTPRedirectHandler):
     max_redirections = _MAX_REDIRECTS
 
 
-def _http_get(url: str) -> bytes | None:
+def _http_get(url: str, *, _checked: bool = False) -> bytes | None:
     """本地直抓，初始 URL 和跳转均需校验。"""
-    if _ssrf_blocked(url):
+    if not _checked and _ssrf_blocked(url):
         return None
     req = urllib.request.Request(
         url, headers={"User-Agent": _UA,
@@ -153,7 +156,7 @@ def _http_get(url: str) -> bytes | None:
         with opener.open(req, timeout=timeout(_TIMEOUT)) as r:
             data = r.read(_MAX_BYTES + 1)
             return data if len(data) <= _MAX_BYTES else None
-    except (OSError, ValueError):
+    except (OSError, HTTPException, ValueError):
         return None
 
 
@@ -162,8 +165,7 @@ def _jina_reader(url: str, max_chars: int) -> str:
 
     默认关闭（本机实测 403 被风控）：设 SEARCHBRAIN_ENABLE_JINA=1 才启用。
     """
-    import os as _os
-    if not _os.environ.get("SEARCHBRAIN_ENABLE_JINA"):
+    if not env_bool("SEARCHBRAIN_ENABLE_JINA", False):
         return ""
     req = urllib.request.Request(
         f"https://r.jina.ai/{url}", headers={"User-Agent": _UA})
@@ -181,10 +183,13 @@ def _jina_reader(url: str, max_chars: int) -> str:
 def fetch_web(url: str, max_chars: int = 2000) -> tuple[str, str]:
     """抓取网页正文（带来源标记）。
 
-    返回 (正文, source)。source ∈ {"local", "firecrawl", "jina", ""}。
+    返回 (正文, source)。source ∈ {"local", "deepseek_fetch", "firecrawl", "jina", ""}。
     任何环节失败都返回 ("", "")，由调用方决定是否补抓。
     """
-    raw = _http_get(url)
+    # 只校验一次 SSRF，同时防止把本地拦截地址转交给远端服务。
+    if _ssrf_blocked(url):
+        return "", ""
+    raw = _http_get(url, _checked=True)
     if raw:
         try:
             parser = _Extract()
@@ -194,9 +199,6 @@ def fetch_web(url: str, max_chars: int = 2000) -> tuple[str, str]:
                 return text, "local"
         except Exception:
             pass
-    # 不把本地拦截的地址转交给远端服务。
-    if _ssrf_blocked(url):
-        return "", ""
     # 本地失败/太短 → DeepSeek Fetch（同 Key，成功才计费，远端渲染优先）
     key = get_key("DEEPSEEK_API_KEY")
     if key:

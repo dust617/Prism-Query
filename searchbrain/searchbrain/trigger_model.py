@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 
 from . import jev
 from . import llm
@@ -61,9 +62,10 @@ def _env_float(name: str, default: float) -> float:
 _JEV_LOW = _env_float("SEARCHBRAIN_JEV_LOW", 0.20)
 _JEV_HIGH = _env_float("SEARCHBRAIN_JEV_HIGH", 0.80)
 
-# 判决备忘：同一 query 不重复仲裁（MCP 进程常驻，重题常见）
+# 判决备忘：同一 query 不重复仲裁（MCP/HTTP 并发安全）
 _MEMO: dict[str, bool] = {}
 _MEMO_MAX = 256
+_MEMO_LOCK = threading.Lock()
 
 
 def _parse_verdict(text: str) -> bool | None:
@@ -90,8 +92,9 @@ def arbitrate(query: str) -> bool | None:
     key = (query or "").strip()
     if not key:
         return None
-    if key in _MEMO:
-        return _MEMO[key]
+    with _MEMO_LOCK:
+        if key in _MEMO:
+            return _MEMO[key]
     verdict = _arbitrate_with_jev(key)
     if verdict is None:
         text = llm.call(f"用户问题: {key}\n{_PROMPT_TAIL}",
@@ -99,9 +102,10 @@ def arbitrate(query: str) -> bool | None:
                         timeout=3, budget_s=3)
         verdict = _parse_verdict(text or "")
     if verdict is not None:
-        if len(_MEMO) >= _MEMO_MAX:
-            _MEMO.clear()
-        _MEMO[key] = verdict
+        with _MEMO_LOCK:
+            if len(_MEMO) >= _MEMO_MAX:
+                _MEMO.clear()
+            _MEMO[key] = verdict
     return verdict
 
 

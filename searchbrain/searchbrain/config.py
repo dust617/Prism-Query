@@ -8,7 +8,20 @@ import math
 import os
 from pathlib import Path
 
-KEYLESS = os.environ.get("SEARCHBRAIN_KEYLESS", "").strip().lower() in ("1", "true", "on", "yes")
+def env_bool(name: str, default: bool = False) -> bool:
+    """统一布尔环境变量解析：1/true/on/yes 为真，0/false/off/no 为假，其余回退默认。"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "on", "yes"):
+        return True
+    if val in ("0", "false", "off", "no"):
+        return False
+    return default
+
+
+KEYLESS = env_bool("SEARCHBRAIN_KEYLESS", False)
 
 def _credential_file() -> Path:
     # 显式路径优先；未设置时才保留旧客户端的自动发现顺序。
@@ -65,12 +78,12 @@ def get_key(name: str) -> str | None:
 
 
 def _jwt_expired(token: str) -> bool:
-    """判断 JWT 是否已过期（无需网络请求）；非 JWT/无 exp 一律视为未过期。"""
+    """判断 JWT 是否已过期（无需网络请求）；非 JWT/无 exp 视为未过期，畸形载荷视为不可用。"""
     import base64 as _b64
     import json as _json
     import time as _time
 
-    if token.count(".") != 2:
+    if not isinstance(token, str) or token.count(".") != 2:
         return False
     try:
         part = token.split(".")[1]
@@ -78,6 +91,8 @@ def _jwt_expired(token: str) -> bool:
         payload = _json.loads(_b64.urlsafe_b64decode(part))
     except Exception:
         return False
+    if not isinstance(payload, dict):
+        return True
     exp = payload.get("exp")
     if not isinstance(exp, (int, float)):
         return False
@@ -105,6 +120,7 @@ def resolve_openai_auth() -> tuple[str, str] | None:
       2. 本机 Pi/Codex 已保存的会话登录态
       3. OPENAI_API_KEY（真 API Key，走官方/网关 Responses）
 
+    自动跳过已过期的 JWT 会话凭据，避免旧登录态屏蔽有效 Codex token 或 API Key。
     绝不在日志或返回值中泄露 secret；调用方负责脱敏。
     """
     if KEYLESS:
@@ -112,11 +128,11 @@ def resolve_openai_auth() -> tuple[str, str] | None:
     import json as _json
     from pathlib import Path as _Path
 
+    candidates: list[tuple[str, str]] = []
     env_codex = os.environ.get("OPENAI_CODEX_TOKEN") or None
     if env_codex:
-        return env_codex, "codex"
+        candidates.append((env_codex, "codex"))
     # 本机已有登录会话：Pi 与 Codex 两处都可能是"长期都有"的订阅授权
-    candidates = []
     auth_pi = _Path.home() / ".pi" / "agent" / "auth.json"
     if auth_pi.exists():
         try:
@@ -135,8 +151,9 @@ def resolve_openai_auth() -> tuple[str, str] | None:
                 candidates.append((v, "codex"))
         except Exception:
             pass
-    if candidates:
-        return candidates[0]
+    for secret, kind in candidates:
+        if not _jwt_expired(secret):
+            return secret, kind
     env_key = os.environ.get("OPENAI_API_KEY") or None
     if env_key:
         return env_key, "key"
@@ -188,6 +205,4 @@ class Defaults:
     GAP_MODEL_ENABLED = True
     # Trigger 灰区模型仲裁：规则分低于阈值但无明确负向时，用小模型判一次
     # "该不该搜"（判要搜按 S1 档起步）。SEARCHBRAIN_TRIGGER_MODEL=0 关闭。
-    TRIGGER_MODEL_ENABLED = os.environ.get(
-        "SEARCHBRAIN_TRIGGER_MODEL", "1").strip().lower() not in (
-        "0", "false", "off", "no")
+    TRIGGER_MODEL_ENABLED = env_bool("SEARCHBRAIN_TRIGGER_MODEL", True)

@@ -13,6 +13,7 @@ from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
 from .base import SearchProvider
+from .keyless_specialists import _embedded_error
 
 _URL = "https://api.anysearch.com/v1/search"
 _ZH = re.compile(r"[\u4e00-\u9fff]")
@@ -24,6 +25,7 @@ class AnySearchProvider(SearchProvider):
     cost_level = "low"
     billing = "quota"           # 约 1000 次/天
     latency_class = "medium"    # 实测 3.3~5.0s
+    estimated_unit_cost = 0.001
 
     def __init__(self):
         self._key = get_key("ANYSEARCH_API_KEY")
@@ -45,10 +47,16 @@ class AnySearchProvider(SearchProvider):
                 data = json.loads(r.read().decode())
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": str(exc)})
-        results = data.get("data", {}).get("results", [])
+                                  raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
+        emb = _embedded_error(data)
+        if emb:
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": emb})
+        results = data.get("data", {}).get("results", []) if isinstance(data.get("data"), dict) else []
         items = []
         for r_ in results[: request.max_results]:
+            if not isinstance(r_, dict):
+                continue
             items.append(SearchItem(
                 title=r_.get("title", ""),
                 url=r_.get("url", ""),
@@ -56,4 +64,4 @@ class AnySearchProvider(SearchProvider):
                 source=self.name,
             ))
         return ProviderResult(provider=self.name, query=request.query,
-                              items=items, estimated_cost=0.001)
+                              items=items, estimated_cost=0.001 if items else 0.0)

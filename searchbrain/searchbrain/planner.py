@@ -23,8 +23,14 @@ import re
 from . import llm
 from .models import SearchLevel, SubQuery
 
-# 对象分隔符（顿号/逗号/斜杠/和/与/及/英文 and/or/vs）
-_SPLIT = re.compile(r"[,，、/]|和|与|及|\s+(?:and|or|vs)\s+", re.I)
+# 对象分隔符（顿号/逗号/斜杠/以及/和/与/及/英文 and/or/vs）
+# 先用占位符保护完整复合专有名词（英文斜杠缩写严格限定左右非字母数字边界，防止 OpenAI/Oracle 误匹 I/O）。
+_COMPOUND_PROTECT = re.compile(
+    r"(?<![A-Za-z0-9])(?:C/C\+\+|I/O|UI/UX|CI/CD)(?![A-Za-z0-9])|"
+    r"和平精英|共和国|和平|饱和|温和|和谐|参与|给予|授予|与时俱进|普及|涉及|波及|及时",
+    re.I,
+)
+_SPLIT = re.compile(r"[,，、/]|以及|和|与|及|\s+(?:and|or|vs)\s+", re.I)
 # 话题噪声（只去虚词/疑问词，保留 优缺点/价格/功能 等有意义名词）
 _TOPIC_NOISE = re.compile(
     r"比较|对比|哪个|哪家|谁|更适合|谁更好|该选|推荐|的|有|有什么|"
@@ -64,8 +70,23 @@ def _split_compare(query: str) -> tuple[list[str], str]:
     # 话题：去掉噪声后剩余（如 优缺点/价格/桌面应用）
     topic = _TOPIC_NOISE.sub(" ", topic_raw)
     topic = re.sub(r"\s+", " ", topic).strip()
-    # 对象段按分隔符切
-    parts = [p.strip() for p in _SPLIT.split(seg) if p.strip()]
+    # 对象段按分隔符切（先遮罩完整复合词，切完还原）
+    saved: list[str] = []
+
+    def _mask(match: re.Match) -> str:
+        idx = len(saved)
+        saved.append(match.group(0))
+        return f"\x00M{idx}\x00"
+
+    masked_seg = _COMPOUND_PROTECT.sub(_mask, seg)
+    parts = []
+    for p in _SPLIT.split(masked_seg):
+        p = p.strip()
+        if not p:
+            continue
+        for idx, orig in enumerate(saved):
+            p = p.replace(f"\x00M{idx}\x00", orig)
+        parts.append(p)
     if len(parts) < 2:
         return [], ""
     # 对象须为简单词/短语，避免把句子碎片当对象

@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import email.utils as _email_utils
 import html as _html
 import os
 import re
@@ -22,6 +23,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from ..evidence import detect_locale_lang
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
 from .base import SearchProvider
@@ -42,12 +44,13 @@ _ES_WORDS = re.compile(
 
 
 def _locale(query: str) -> tuple[str, str, str]:
-    """按查询语言选 hl/gl/ceid，让 RSS 返回对应语言的本地新闻。"""
-    if _PT_CHARS.search(query) or _PT_WORDS.search(query):
+    """按查询语言选 hl/gl/ceid（复用统一语种识别，剔除 URL/.com 误判）。"""
+    lang = detect_locale_lang(query)
+    if lang == "pt":
         return "pt-BR", "BR", "BR:pt-419"
-    if _ES_CHARS.search(query) or _ES_WORDS.search(query):
+    if lang == "es":
         return "es-419", "MX", "MX:es-419"
-    if re.search(r"[\u4e00-\u9fff]", query):
+    if lang == "zh":
         return "zh-CN", "CN", "CN:zh-Hans"
     return "en-US", "US", "US:en"
 
@@ -59,6 +62,20 @@ def _timeout() -> float:
     except ValueError:
         return 10.0
     return v if 3.0 <= v <= 60.0 else 10.0
+
+
+def _iso_pubdate(raw: str) -> str | None:
+    """把 RSS RFC-2822 pubDate 归一为 UTC ISO 字符串，便于限时过滤。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = _email_utils.parsedate_to_datetime(text)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(_email_utils.datetime.timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return text
 
 
 class GoogleNewsProvider(SearchProvider):
@@ -82,7 +99,7 @@ class GoogleNewsProvider(SearchProvider):
                 raw = r.read()
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": str(exc)[:200]})
+                                  raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
         try:
             root = ET.fromstring(raw)
         except ET.ParseError as exc:
@@ -109,7 +126,7 @@ class GoogleNewsProvider(SearchProvider):
                 title=title or link, url=link,
                 snippet=(snippet or publisher)[:240],
                 source=publisher or self.name,
-                published_at=(node.findtext("pubDate") or "").strip() or None))
+                published_at=_iso_pubdate(node.findtext("pubDate") or "")))
             if len(items) >= limit:
                 break
         return ProviderResult(provider=self.name, query=request.query,

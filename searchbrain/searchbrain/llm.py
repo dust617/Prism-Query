@@ -17,14 +17,14 @@ import json
 import queue
 import threading
 import time
+import urllib.error
 import urllib.request
+from typing import Callable
 
 from .config import get_key
 from . import timing
 
 # 候选端点池：按"免费 → 便宜"排序。
-# 每个端点: (name, chat/completions URL, key_env, model_env, model_default)
-# model_default 仅在无法从 env 读取时用；火山方舟的接入点 ID 必须由 env 指定。
 _CANDIDATES = [
     ("deepseek_volc",
      "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
@@ -38,12 +38,93 @@ _CANDIDATES = [
 ]
 
 _TIMEOUT = 30
+_LLM_BREAK_FAILS = 3
+_LLM_COOLDOWN = 90.0
+_LLM_AUTH_COOLDOWN = 600.0
+_LLM_BREAKER: dict[str, dict] = {}
+_LLM_BREAKER_LOCK = threading.Lock()
+
+
+def _breaker_key(url: str, model: str) -> str:
+    return f"{url}|{model}"
+
+
+def _is_breaker_open(url: str, model: str) -> bool:
+    with _LLM_BREAKER_LOCK:
+        st = _LLM_BREAKER.get(_breaker_key(url, model))
+        return bool(st) and st["until"] > time.time()
+
+
+def _breaker_gen(url: str, model: str) -> int:
+    with _LLM_BREAKER_LOCK:
+        st = _LLM_BREAKER.get(_breaker_key(url, model))
+        return int(st.get("gen", 0)) if st else 0
+
+
+def _mark_success(url: str, model: str, expected_gen: int | None = None) -> None:
+    """仅当在途期间未发生新故障（代次一致）且无未到期冷却时清理故障记录。"""
+    with _LLM_BREAKER_LOCK:
+        st = _LLM_BREAKER.get(_breaker_key(url, model))
+        if not st:
+            return
+        if expected_gen is not None and int(st.get("gen", 0)) != expected_gen:
+            return
+        if st.get("until", 0.0) > time.time():
+            return
+        st["fails"] = 0
+        st["until"] = 0.0
+
+
+def _mark_failure(url: str, model: str, *, open_now: bool = False,
+                  cooldown: float = _LLM_COOLDOWN) -> None:
+    with _LLM_BREAKER_LOCK:
+        now = time.time()
+        st = _LLM_BREAKER.setdefault(
+            _breaker_key(url, model), {"fails": 0, "until": 0.0, "gen": 0})
+        st["fails"] += 1
+        st["gen"] = int(st.get("gen", 0)) + 1
+        if open_now or st["fails"] >= _LLM_BREAK_FAILS:
+            st["until"] = max(st.get("until", 0.0), now + cooldown)
+
+
+def _active_candidates() -> list[tuple[str, str, str]]:
+    cands = []
+    for _name, url, key_env, model_env, model_default in _CANDIDATES:
+        key = get_key(key_env)
+        if not key:
+            continue
+        model = get_key(model_env) or model_default
+        if not model:
+            continue
+        if _is_breaker_open(url, model):
+            continue
+        cands.append((url, key, model))
+    return cands
+
+
+def has_available_candidate() -> bool:
+    """当前是否存在未熔断、已配置的小模型候选（供调用方避免无模型时的多余前置抓页）。"""
+    return bool(_active_candidates())
+
+
+def _extract_content(raw: object) -> str | None:
+    """把 chat/completions 的 content 归一为非空文本；非文本/空白视为无效。"""
+    if isinstance(raw, str):
+        text = raw.strip()
+        return text or None
+    if isinstance(raw, list):
+        parts = [c.get("text", "") for c in raw
+                 if isinstance(c, dict) and isinstance(c.get("text"), str)]
+        text = "\n".join(p.strip() for p in parts if p.strip()).strip()
+        return text or None
+    return None
 
 
 def _chat(url: str, key: str, model: str, system: str, prompt: str,
           max_tokens: int, temperature: float,
           timeout: int | None = None) -> str | None:
-    """调用一次 OpenAI 兼容 chat/completions；失败返回 None。"""
+    """调用一次 OpenAI 兼容 chat/completions；失败或无效内容返回 None 并维护端点熔断。"""
+    gen_before = _breaker_gen(url, model)
     body = {
         "model": model,
         "messages": [
@@ -60,38 +141,72 @@ def _chat(url: str, key: str, model: str, system: str, prompt: str,
     try:
         with urllib.request.urlopen(req, timeout=timeout or _TIMEOUT) as r:
             data = json.loads(r.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
-    except Exception:
+        if not isinstance(data, dict):
+            _mark_failure(url, model)
+            return None
+        if data.get("error"):
+            err = data["error"]
+            code = err.get("code") if isinstance(err, dict) else None
+            if code in (401, 403):
+                _mark_failure(url, model, open_now=True, cooldown=_LLM_AUTH_COOLDOWN)
+            elif code == 429:
+                _mark_failure(url, model, open_now=True, cooldown=_LLM_COOLDOWN)
+            else:
+                _mark_failure(url, model)
+            return None
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            _mark_failure(url, model)
+            return None
+        msg = choices[0].get("message")
+        raw_content = msg.get("content") if isinstance(msg, dict) else None
+        content = _extract_content(raw_content)
+        if content:
+            _mark_success(url, model, expected_gen=gen_before)
+            return content
+        _mark_failure(url, model)
         return None
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code in (401, 403):
+            _mark_failure(url, model, open_now=True, cooldown=_LLM_AUTH_COOLDOWN)
+        elif code == 429:
+            _mark_failure(url, model, open_now=True, cooldown=_LLM_COOLDOWN)
+        else:
+            _mark_failure(url, model)
+        return None
+    except Exception:
+        _mark_failure(url, model)
+        return None
+
+
+def _is_valid_text(text: object, validator: Callable[[str], bool] | None) -> str | None:
+    if not isinstance(text, str):
+        return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    if validator is not None:
+        try:
+            if not validator(cleaned):
+                return None
+        except Exception:
+            return None
+    return cleaned
 
 
 def call(prompt: str, system: str = "", max_tokens: int = 600,
          temperature: float = 0.2, timeout: int | None = None,
-         budget_s: float | None = None, race: bool = False) -> str | None:
-    """按候选池顺序尝试最便宜可用模型；全部失败返回 None。
-
-    timeout：单次请求超时秒数；轻任务（如触发仲裁）可传小值避免灰区阻塞。
-    budget_s：整次 call 的墙钟预算（跨候选累计）。2026-10-24 加：解析/缺口这类
-      轻任务实测 1.8~4.8s，但方舟偶发卡到 12s+，而"逐个候选各等 timeout"会把
-      最坏情况累加成 3×timeout（30s×3）。给总预算后，每个候选只拿剩余时间，
-      超了就换下一个（air 池里还有 doubao/deepseek 兜底）。
-    race：并发提交所有候选，谁先成功用谁（2026-10-24 加）。串行时只要排在前面的
-      方舟入口卡住，整个预算就被它吃光，后面更快的官方接口根本没机会试——
-      实测"模型缺口判断"因此固定花掉 12s。并发下耗时 ≈ 最快的那个（1~3s），
-      代价是可能多付 1~2 次小模型调用（单次 ~$0.0002，可忽略）。
-    """
-    cands = []
-    for _name, url, key_env, model_env, model_default in _CANDIDATES:
-        key = get_key(key_env)
-        if not key:
-            continue
-        model = get_key(model_env) or model_default
-        if not model:
-            continue  # 火山方舟接入点 ID 未配置，跳过
-        cands.append((url, key, model))
+         budget_s: float | None = None, race: bool = False,
+         validator: Callable[[str], bool] | None = None) -> str | None:
+    """按候选池顺序尝试最便宜可用模型；全部失败或未通过校验返回 None。"""
+    cands = _active_candidates()
     if not cands:
         return None
-    # 在线程启动前确定预算，子线程不会自动继承调用方的 ContextVar。
     try:
         timeout = timing.timeout(timeout if timeout is not None else _TIMEOUT)
         if budget_s is not None:
@@ -102,7 +217,7 @@ def call(prompt: str, system: str = "", max_tokens: int = 600,
         return None
 
     if race and len(cands) > 1:
-        return _race(cands, system, prompt, max_tokens, temperature, timeout)
+        return _race(cands, system, prompt, max_tokens, temperature, timeout, validator)
 
     started = time.monotonic()
     for url, key, model in cands:
@@ -113,18 +228,20 @@ def call(prompt: str, system: str = "", max_tokens: int = 600,
         if budget_s is not None:
             left = budget_s - (time.monotonic() - started)
             if left <= 1.0:
-                break  # 预算耗尽，交给调用方的规则兜底
+                break
             per = min(per, left) if per is not None else left
-        text = _chat(url, key, model, system, prompt, max_tokens, temperature,
-                     timeout=per)
-        if text:
-            return text
+        raw = _chat(url, key, model, system, prompt, max_tokens, temperature,
+                    timeout=per)
+        valid = _is_valid_text(raw, validator)
+        if valid:
+            return valid
     return None
 
 
 def _race(cands: list[tuple[str, str, str]], system: str, prompt: str,
-          max_tokens: int, temperature: float, timeout: float) -> str | None:
-    """并发跑所有候选，返回第一个成功的结果；全部失败/超时返回 None。"""
+          max_tokens: int, temperature: float, timeout: float,
+          validator: Callable[[str], bool] | None = None) -> str | None:
+    """并发跑所有候选，返回第一个通过有效性校验的文本；无效/空白响应不挤掉后续合格结果。"""
     results: queue.Queue = queue.Queue()
     stop = threading.Event()
 
@@ -135,11 +252,9 @@ def _race(cands: list[tuple[str, str, str]], system: str, prompt: str,
                      timeout=timeout)
         results.put(text)
 
-    threads = []
     for url, key, model in cands:
         t = threading.Thread(target=worker, args=(url, key, model), daemon=True)
         t.start()
-        threads.append(t)
 
     deadline = time.monotonic() + timeout
     try:
@@ -148,12 +263,13 @@ def _race(cands: list[tuple[str, str, str]], system: str, prompt: str,
             if left <= 0:
                 break
             try:
-                text = results.get(timeout=left)
+                raw = results.get(timeout=left)
             except queue.Empty:
                 break
-            if text:
+            valid = _is_valid_text(raw, validator)
+            if valid:
                 stop.set()
-                return text
+                return valid
     finally:
         stop.set()
     return None

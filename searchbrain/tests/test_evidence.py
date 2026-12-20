@@ -16,7 +16,8 @@ from searchbrain.policy import classify_intent, domain_credibility
 class SourceTypeTests(unittest.TestCase):
     def test_official_docs_label(self) -> None:
         self.assertEqual(_source_type("https://openai.com/docs/api"), "official_docs")
-        self.assertEqual(_source_type("https://www.google.com/search"), "official_docs")
+        self.assertEqual(_source_type("https://developers.google.com/search/docs"), "official_docs")
+        self.assertEqual(_source_type("https://www.google.com/search"), "web")
 
     def test_community_and_social_labels(self) -> None:
         self.assertEqual(_source_type("https://github.com/x/y"), "community")

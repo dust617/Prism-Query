@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 
+from .config import env_bool
 from .models import SearchResponse
 
 # 日志目录：~/.searchbrain/（用户目录，不在任何仓库内）
@@ -26,7 +27,7 @@ def record(resp: SearchResponse,
     tokens_by_provider: {provider: token数}，由 orchestrator 从
     ProviderResult.raw_metadata 汇总传入（SearchResponse 已归一化，不含此信息）。
     """
-    if os.environ.get("SEARCHBRAIN_DISABLE_USAGE_LOG") == "1":
+    if env_bool("SEARCHBRAIN_DISABLE_USAGE_LOG", False):
         return
     try:
         _LOG_DIR.mkdir(parents=True, exist_ok=True)

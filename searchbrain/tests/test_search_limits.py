@@ -60,7 +60,10 @@ class LimitsTests(unittest.TestCase):
 
     def test_keyless_isolates_inherited_keys_and_auth_files(self):
         env = {**os.environ, "SEARCHBRAIN_KEYLESS": "1", "EXA_API_KEY": "fixture-only",
-               "OPENAI_CODEX_TOKEN": "fixture-only", "OPENAI_API_KEY": "fixture-only"}
+               "OPENAI_CODEX_TOKEN": "fixture-only", "OPENAI_API_KEY": "fixture-only",
+               "GITHUB_TOKEN": "fixture-only", "BRAVE_API_KEY": "fixture-only",
+               "SERPER_API_KEY": "fixture-only", "BOCHA_API_KEY": "fixture-only",
+               "XAI_API_KEY": "fixture-only", "SEARCHBRAIN_SEARXNG_URL": "http://127.0.0.1:8888"}
         # Any credential file read would fail before the assertions.
         source = """
 from unittest.mock import patch
@@ -70,7 +73,12 @@ with patch('pathlib.Path.read_text', side_effect=AssertionError('unexpected cred
     register.load_providers()
     assert config.resolve_openai_auth() is None
     assert config.get_key('EXA_API_KEY') is None
-    assert {p.name for p in base.available()} == {'exa', 'ddg', 'gnews', 'keenable', 'parallel'}
+    assert config.get_key('GITHUB_TOKEN') is None
+    assert config.get_key('BRAVE_API_KEY') is None
+    assert {p.name for p in base.available()} == {
+        'exa', 'ddg', 'gnews', 'keenable', 'parallel',
+        'hn', 'github', 'openalex', 'wikipedia',
+    }
     assert all(p.billing == 'free' for p in base.available())
 """
         subprocess.run([sys.executable, "-c", source], env=env, check=True, timeout=10,

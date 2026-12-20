@@ -24,6 +24,7 @@ from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
 from .base import SearchProvider
+from .keyless_specialists import _embedded_error
 
 _SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
 _FETCH_URL = "https://api.deepseek.com/v1/tools/fetch"
@@ -70,6 +71,7 @@ class DeepSeekSearchProvider(SearchProvider):
     billing = "per_search"      # ¥5/千次成功请求
     latency_class = "fast"      # 实测 360~660ms
     evidence_mode = "urls"
+    estimated_unit_cost = _COST_PER_SUCCESS
 
     def __init__(self):
         self._key = get_key("DEEPSEEK_API_KEY")
@@ -100,7 +102,11 @@ class DeepSeekSearchProvider(SearchProvider):
                 raw_metadata={"error": f"HTTP {exc.code} {detail}".strip()})
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": str(exc)[:200]})
+                                  raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
+        emb = _embedded_error(data)
+        if emb:
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": emb})
         results = data.get("results") or []
         if not results:
             # 正常结束但无匹配：按计费口径不收费，cost=0，且不算失败

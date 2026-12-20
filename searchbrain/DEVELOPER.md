@@ -69,13 +69,16 @@ searchbrain/
 | Parallel Fast | search_web/global | 官方资料、补搜 | 匿名 MCP |
 | Exa | search_web/search_code/global | 语义/项目/报告 | 托管 MCP；可选 EXA_API_KEY |
 | Google News / DuckDuckGo | search_web | 多语新闻 / 通用备用 | 免 Key |
+| Hacker News / GitHub / OpenAlex / Wikipedia | search_social/search_code/academic/web | 社区/开源/论文/百科兜底 | 免 Key（GitHub 可选 GITHUB_TOKEN） |
+| Brave / Serper / Bocha / SearXNG / xAI | search_web/search_social/news | 按需增强源 | 各自对应 API Key / SEARCHBRAIN_SEARXNG_URL |
 | Firecrawl | fetch_url/extract/crawl/search | 网页理解层 | FIRECRAWL_API_KEY |
 | DeepSeek | search_web/research/answer/zh | 深度/改写(自动多查询) | auth.json(deepseek) |
 | Doubao 豆包 | search_web/research/answer/zh/global | 中文深度补充(模型自动搜) | ARK_API_KEY+DOUBAO_MODEL |
 
-- `router.rank_candidates()` 同时服务正常调用与 `python bench_scores.py`。先排除已用源和冷却源，再看手动偏好、原生过滤支持、优先免费源、专项匹配、通用候选、备用源。同档按语言、适配、速度、成本排序。手动偏好仍遵守冷却和过滤限制。
+- `router.rank_candidates()` 同时服务正常调用与 `python bench_scores.py`。先排除已用源和冷却源，并按场景与域名门控垂直源；S1/S2 保持免费公有源优先，S3/S4 放开让高适配专业源同档竞争；HTTP 429/401/403 立即熔断冷却，连续 3 次网络/上游异常触发熔断（正常空结果按剩余预算自动换源但不全局熔断）。
+- HTTP 服务默认禁止跨站 Origin 访问且要求 `Content-Type: application/json`（仅 `SEARCHBRAIN_HTTP_CORS_ORIGIN` 白名单回显），支持 `SEARCHBRAIN_HTTP_TOKEN` 可选 Bearer 鉴权，并透传 `domains`/`exclude_domains`/`freshness_days`/`max_results`/`max_cost`。
 - `max_queries` 约束搜索尝试，失败和缓存命中都占一次。S1–S4 的初始/最高次数分别为 1/3、2/4、4/8、8/12。只有存在缺口、失败或尚未完成的对象才扩大预算。相同查询连续三次无匹配就停止补搜。
-- 搜索请求按剩余时间和单源上限缩短网络超时。`SEARCHBRAIN_TOTAL_TIMEOUT_S` 是协作式时间预算，DNS、系统网络栈和正在进行的读取可能超时返回。显式费用上限按已返回的搜索估算累计判断，不能用于保证账单上限。
+- 搜索请求按剩余时间和单源上限缩短网络超时。`SEARCHBRAIN_TOTAL_TIMEOUT_S` 是协作式时间预算，DNS、系统网络栈和正在进行的读取可能超时返回。显式费用上限在派发前过滤已知固定单价超余量的源，并在返回后累计估算判断；按 token 浮动计费源（如 Perplexity/DeepSeek）的单次真实费用仍可能高于预估，不能替代账单硬上限。
 - 新增 Provider 只需：实现 `providers/base.py` 的 `SearchProvider` + 在 `register.py` 注册（key 自动检测）
 - 凭据统一放 `.searchbrain-credentials.env`（不入仓库）；智谱/DeepSeek 从 `~/.pi/agent/auth.json` 读取
 

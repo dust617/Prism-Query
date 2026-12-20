@@ -17,6 +17,11 @@ def until(deadline: float):
         _deadline.reset(token)
 
 
+def deadline() -> float:
+    """返回当前生效的最早截止时间戳（单调时钟）；无限制时返回 inf。"""
+    return _deadline.get()
+
+
 def timeout(seconds: float) -> float:
     """在每次网络请求前重算，避免一连串兜底各自拿到完整超时。"""
     remaining = _deadline.get() - time.monotonic()

@@ -82,6 +82,7 @@ class Evidence:
     authority: float = 0.0            # 该类型来源的权威度（由 Policy 决定，非固定）
     source_pref: str = ""            # 来自子查询/gap 的来源偏好类型（空=无偏好）
     batch: int = 0                    # 同一轮搜索的批次，供去重时保住后一个主题
+    origin_call: int = -1             # 产生该证据的内部调用序号（仅用于引用归属，不对外序列化）
 
 
 @dataclass

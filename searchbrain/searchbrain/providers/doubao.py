@@ -13,7 +13,8 @@ import urllib.request
 from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
-from .base import SearchProvider
+from .base import SearchProvider, _safe_float
+from .keyless_specialists import _embedded_error
 
 _URL = "https://ark.cn-beijing.volces.com/api/v3/responses"
 
@@ -97,10 +98,11 @@ class VolcProvider(SearchProvider):
                 data = json.loads(r.read().decode())
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": str(exc)})
-        # 提取 web_search_call（是否触发搜索）、最终回答、引用条目和 token 消耗。
-        # 引用条目来自 message content 的 annotations（url_citation，同 OpenAI 格式）：
-        # 火山方舟联网插件返回真实引用，提取后能进入证据层（不再只是 answer-only）。
+                                  raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
+        emb = _embedded_error(data)
+        if emb:
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": emb})
         searched = False
         text_parts: list[str] = []
         items = []
@@ -128,12 +130,13 @@ class VolcProvider(SearchProvider):
                 if msg_texts:
                     text_parts = msg_texts  # 保留最后一条 message 的文本块
         text = "\n".join(text_parts).strip()
-        usage = data.get("usage", {})
-        tokens = usage.get("total_tokens", 0)
-        # 成本按实际 token 估算（关掉深度思考后 token 明显下降，硬编码会虚高）。
-        # 混合费率可覆盖：默认 $1/1M token ≈ ¥7/1M，属量级估算，不是账单。
+        usage = data.get("usage", {}) if isinstance(data.get("usage"), dict) else {}
+        tokens = _safe_float(usage.get("total_tokens"), 0.0)
         rate = _estimate_rate()
-        cost = round(tokens / 1_000_000 * rate, 6) if tokens else 0.005
+        if not text and not items:
+            cost = 0.0
+        else:
+            cost = round(tokens / 1_000_000 * rate, 6) if tokens > 0 else 0.005
         return ProviderResult(provider=self.name, query=request.query,
                               items=items[:request.max_results],
                               answer=text or None,

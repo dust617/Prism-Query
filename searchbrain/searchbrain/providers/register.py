@@ -14,8 +14,12 @@ from .anysearch import AnySearchProvider
 from .doubao import VolcProvider
 from .ddg import DuckDuckGoProvider
 from .gnews import GoogleNewsProvider
+from .keyless_specialists import (GitHubSearchProvider, HackerNewsProvider,
+                                  OpenAlexProvider, WikipediaProvider)
 from .keyless_web import KeenableProvider, ParallelProvider
 from .openai import OpenAIProvider
+from .optional_web import (BochaProvider, BraveSearchProvider, SearXNGProvider,
+                           SerperProvider, XAIProvider)
 
 
 def load_providers() -> None:
@@ -51,14 +55,30 @@ def load_providers() -> None:
                 name="deepseek_volc", model_env="DEEPSEEK_VOLC_MODEL",
                 capabilities={"search_web", "research", "answer_with_citations",
                               "zh", "global", "cheap", "free"}, cost_level="low"))
+    if get_key("BRAVE_API_KEY"):
+        register(BraveSearchProvider())
+    if get_key("SERPER_API_KEY"):
+        register(SerperProvider())
+    if get_key("BOCHA_API_KEY"):
+        register(BochaProvider())
+    if get_key("SEARCHBRAIN_SEARXNG_URL"):
+        register(SearXNGProvider())
+    if get_key("XAI_API_KEY"):
+        register(XAIProvider())
     register(KeenableProvider())
     register(ParallelProvider())
+    register(HackerNewsProvider())
+    register(GitHubSearchProvider())
+    register(OpenAlexProvider())
+    register(WikipediaProvider())
     # DuckDuckGo：keyless 免费英文兜底（始终可用）
     register(DuckDuckGoProvider())
     # Google News RSS：keyless 多语本地新闻源（pt-BR / es-419 / zh-CN / en-US）。
     # 补"中文关键词搜不到葡语本地报道"的盲区，2026-10-24 加。
     register(GoogleNewsProvider())
-    # OpenAI：本机已登录 OpenAI 会话或 API Key。
-    # 过期登录态直接不注册（否则每次路由都白试一次 401）。
-    if openai_auth_usable():
-        register(OpenAIProvider())
+    # OpenAI：本机已登录 OpenAI 会话或 API Key；隔离畸形凭据异常，避免影响其他源注册。
+    try:
+        if openai_auth_usable():
+            register(OpenAIProvider())
+    except Exception:
+        pass

@@ -43,7 +43,8 @@ def _jwt_payload(token: str) -> dict:
     try:
         part = token.split(".")[1]
         part += "=" * (-len(part) % 4)
-        return json.loads(base64.urlsafe_b64decode(part))
+        data = json.loads(base64.urlsafe_b64decode(part))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -92,6 +93,7 @@ class OpenAIProvider(SearchProvider):
         self._secret, self._kind = resolve_openai_auth() or (None, "codex")
         self._model = os.environ.get("OPENAI_SEARCH_MODEL") or _DEFAULT_MODEL
         if self._kind == "codex":
+            self.estimated_unit_cost = 0.0
             # 订阅授权：响应里带 url_citation，足够构建证据层
             self._url = _CODEX_URL
             self._extra_headers: dict[str, str] = {
@@ -104,6 +106,7 @@ class OpenAIProvider(SearchProvider):
                 self._extra_headers["originator"] = "searchbrain"
         else:
             self.billing = "per_search"
+            self.estimated_unit_cost = 0.002
             self.capabilities = self.capabilities - {"free"}
             gateway = os.environ.get("OPENAI_RESPONSES_URL") or None
             self._url = gateway or _OPENAI_URL
@@ -135,9 +138,10 @@ class OpenAIProvider(SearchProvider):
         try:
             output = self._stream(req)
         except Exception as exc:
+            msg = _redact(str(exc), [self._secret or ""])[:300] or type(exc).__name__
             return ProviderResult(
                 provider=self.name, query=request.query,
-                raw_metadata={"error": _redact(str(exc), [self._secret or ""])[:300]})
+                raw_metadata={"error": msg})
 
         answer = self._extract_answer(output)
         items = self._extract_citations(output)
@@ -148,7 +152,7 @@ class OpenAIProvider(SearchProvider):
         # Codex 路径费用计入订阅；API Key 路径也收窄为象征性估算
         return ProviderResult(
             provider=self.name, query=request.query,
-            items=items, answer=answer,
+            items=items[:request.max_results], answer=answer,
             estimated_cost=0.0 if self._kind == "codex" else 0.002,
             raw_metadata={"auth": "codex" if self._kind == "codex" else "key",
                           "model": self._model})

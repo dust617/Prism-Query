@@ -29,24 +29,25 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 
-from .config import get_key
+from .config import env_bool, get_key
 
 _URL = "https://openrouter.ai/api/alpha/decisions"
 _DEFAULT_MODEL = "~typesafe/jev-latest"
 _TIMEOUT = 20
 
-# 判决备忘：同一 state+问题不重复花钱（MCP 进程常驻，重题常见）
+# 判决备忘：同一 state+问题不重复花钱（MCP/HTTP 并发安全）
 _MEMO: dict[str, object] = {}
 _MEMO_MAX = 512
+_MEMO_LOCK = threading.Lock()
 
 
 def _enabled() -> bool:
     """SEARCHBRAIN_JEV=0 可整体关闭；无 OpenRouter key 时自动不可用。"""
-    flag = os.environ.get("SEARCHBRAIN_JEV", "1").strip().lower()
-    if flag in ("0", "false", "off", "no"):
+    if not env_bool("SEARCHBRAIN_JEV", True):
         return False
     return bool(get_key("OPENROUTER_API_KEY"))
 
@@ -84,8 +85,9 @@ def decide(state: str, questions: dict,
 def noul(state: str, instructions: str) -> float | None:
     """是非判断，返回"成立"的校准概率（0~1）。"""
     memo_key = f"noul|{instructions}|{state}"
-    if memo_key in _MEMO:
-        return _MEMO[memo_key]  # type: ignore[return-value]
+    with _MEMO_LOCK:
+        if memo_key in _MEMO:
+            return _MEMO[memo_key]  # type: ignore[return-value]
     answers = decide(state, {"q": {"type": "noul", "instructions": instructions}}, timeout=2)
     if not answers:
         return None
@@ -93,9 +95,10 @@ def noul(state: str, instructions: str) -> float | None:
     if not isinstance(raw, (int, float)):
         return None
     prob = max(0.0, min(1.0, float(raw)))
-    if len(_MEMO) >= _MEMO_MAX:
-        _MEMO.clear()
-    _MEMO[memo_key] = prob
+    with _MEMO_LOCK:
+        if len(_MEMO) >= _MEMO_MAX:
+            _MEMO.clear()
+        _MEMO[memo_key] = prob
     return prob
 
 

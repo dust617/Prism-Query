@@ -10,6 +10,11 @@ from urllib.parse import urlsplit
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
 from .base import SearchProvider
+from .keyless_specialists import _embedded_error
+
+
+class _UpstreamError(Exception):
+    pass
 
 
 class _PublicWebProvider(SearchProvider):
@@ -22,7 +27,11 @@ class _PublicWebProvider(SearchProvider):
         raise NotImplementedError
 
     def _results(self, response) -> list:
-        return json.load(response)["results"]
+        payload = json.load(response)
+        emb = _embedded_error(payload)
+        if emb:
+            raise _UpstreamError(emb)
+        return payload["results"]
 
     def search(self, request: SearchRequest) -> ProviderResult:
         result = ProviderResult(provider=self.name, query=request.query)
@@ -60,6 +69,8 @@ class _PublicWebProvider(SearchProvider):
                 if wait.isdecimal() and len(wait) <= 6:
                     result.raw_metadata["retry_after_s"] = int(wait)
             exc.close()
+        except _UpstreamError as exc:
+            result.raw_metadata["error"] = str(exc)[:240]
         except (OSError, HTTPException) as exc:
             result.raw_metadata["error"] = str(exc)[:200] or type(exc).__name__
         except (KeyError, TypeError, ValueError):

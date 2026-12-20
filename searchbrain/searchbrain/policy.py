@@ -70,14 +70,16 @@ import urllib.parse as _urlparse
 
 # 高层级域名 → 基础可信度（按权威度分档）
 _DOMAIN_CRED = [
-    # 一级：官方/权威厂商/机构
-    (("openai.com", "anthropic.com", "microsoft.com", "apple.com",
-      "google.com", "amazon.com", "aliyun.com", "bigmodel.cn",
-      "python.org", "mozilla.org", "w3.org", "github.com",
+    # 一级：官方/权威厂商/机构（排除泛 google.com，避免 www.google.com 跳转页吃到 0.95 权威度）
+    (("openai.com", "anthropic.com", "claude.com", "microsoft.com", "apple.com",
+      "developers.google.com", "cloud.google.com", "ai.google.dev", "blog.google",
+      "amazon.com", "aliyun.com", "bigmodel.cn", "deepseek.com",
+      "python.org", "nodejs.org", "mozilla.org", "w3.org", "github.com",
       "npmjs.com", "pypi.org", "readthedocs.io"), 0.95),
-    # 二级：高信誉技术社区/文档
+    # 二级：高信誉技术社区/文档/学术/第三方版本索引
     (("stackoverflow.com", "gitlab.com", "arxiv.org", "developer.mozilla.org",
-      "rust-lang.org", "golang.org", "kubernetes.io"), 0.85),
+      "rust-lang.org", "golang.org", "kubernetes.io", "news.ycombinator.com",
+      "wikipedia.org", "openalex.org", "doi.org", "endoflife.date"), 0.85),
     # 三级：主流媒体/行业媒体
     (("reuters.com", "bloomberg.com", "bbc.com", "techcrunch.com",
       "theverge.com", "wired.com", "36kr.com", "ithome.com"), 0.8),

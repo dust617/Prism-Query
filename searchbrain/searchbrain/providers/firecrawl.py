@@ -12,6 +12,7 @@ from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
 from .base import SearchProvider
+from .keyless_specialists import _embedded_error
 
 _SEARCH = "https://api.firecrawl.dev/v2/search"
 _SCRAPE = "https://api.firecrawl.dev/v2/scrape"
@@ -23,6 +24,7 @@ class FirecrawlProvider(SearchProvider):
     cost_level = "medium"
     billing = "quota"           # credits 套餐
     latency_class = "medium"    # 实测 1.8~2.6s
+    estimated_unit_cost = 0.003
 
     def __init__(self):
         self._key = get_key("FIRECRAWL_API_KEY")
@@ -41,7 +43,11 @@ class FirecrawlProvider(SearchProvider):
                 data = json.loads(r.read().decode())
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": str(exc)})
+                                  raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
+        emb = _embedded_error(data)
+        if emb:
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": emb})
         items = []
         web = data.get("data", {}).get("web", []) if isinstance(
             data.get("data"), dict) else []
@@ -53,7 +59,7 @@ class FirecrawlProvider(SearchProvider):
                 source=self.name,
             ))
         return ProviderResult(provider=self.name, query=request.query,
-                              items=items, estimated_cost=0.003)
+                              items=items, estimated_cost=0.003 if items else 0.0)
 
     def scrape(self, url: str, max_chars: int = 2000) -> str:
         """抓取指定 URL 正文（markdown）。失败返回空串。"""

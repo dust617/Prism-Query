@@ -13,6 +13,7 @@ from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
 from .base import SearchProvider
+from .keyless_specialists import _embedded_error
 
 _URL = "https://open.bigmodel.cn/api/paas/v4/web_search"
 _HEADERS = {"Content-Type": "application/json"}
@@ -37,6 +38,7 @@ class GLMProvider(SearchProvider):
     cost_level = "low"
     billing = "per_search"      # search_std ¥0.01/次
     latency_class = "fast"      # 实测 0.8~1.7s（下限档）
+    estimated_unit_cost = 0.0015
     # GLM 每次搜索都可能扣费；默认走较低成本的标准引擎。
     # 需要专业引擎时由环境变量或构造参数显式升级，避免自动路由隐式提高单次价格。
     _engine = "search_std"
@@ -64,7 +66,11 @@ class GLMProvider(SearchProvider):
                 data = json.loads(r.read().decode())
         except Exception as exc:  # 网络/限流等，向上带上下文
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": str(exc)})
+                                  raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
+        emb = _embedded_error(data)
+        if emb:
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": emb})
         items = []
         for r_ in data.get("search_result", [])[: request.max_results]:
             items.append(SearchItem(
@@ -77,6 +83,4 @@ class GLMProvider(SearchProvider):
         return ProviderResult(provider=self.name, query=request.query,
                               items=items,
                               raw_metadata={"search_intent": data.get("search_intent", [])},
-                              # search_std 定价 ¥0.01/次 ≈ $0.0014（原来写 0.005，
-                              # 比真值高 3.5 倍，会虚高成本预算与 _COST 分档）。
-                              estimated_cost=0.0015)
+                              estimated_cost=0.0015 if items else 0.0)

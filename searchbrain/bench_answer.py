@@ -5,10 +5,11 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 import time
 
-sys.path.insert(0, r"D:\Prism-Query\searchbrain")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from searchbrain.models import SearchMode  # noqa: E402
 from searchbrain.orchestrator import search  # noqa: E402

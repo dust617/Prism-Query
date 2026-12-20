@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 
+from searchbrain.config import Defaults
 from searchbrain.depth import decide_level, compute_depth_score
 from searchbrain.models import SearchMode, SearchLevel
 from searchbrain.router import choose_capability
@@ -35,12 +36,12 @@ def load_cases(name: str) -> list[dict]:
             if line.strip()]
 
 
-def run_trigger() -> dict:
+def run_trigger(bias: float = 1.0) -> dict:
     cases = load_cases("trigger_cases.jsonl")
     tp = fp = tn = fn = 0
     for c in cases:
         need, _, _ = compute_need_score(c["query"])
-        pred = need >= NEED_THRESHOLD
+        pred = min(1.0, need * bias) >= NEED_THRESHOLD
         exp = c["expected_search"]
         tp += pred and exp
         fp += pred and not exp
@@ -93,9 +94,13 @@ def main() -> int:
     print("SearchBrain Evals（决策层，不触发网络）")
     print("=" * 50)
 
-    t = run_trigger()
-    print(f"\n[Trigger] {t['cases']} 条 | Precision={t['precision']} "
+    t = run_trigger(bias=1.0)
+    print(f"\n[Trigger bias=1.0] {t['cases']} 条 | Precision={t['precision']} "
           f"Recall={t['recall']} | 漏搜率={t['漏搜率']} 过度搜索率={t['过度搜索率']}")
+    if Defaults.SEARCH_BIAS != 1.0:
+        tb = run_trigger(bias=Defaults.SEARCH_BIAS)
+        print(f"[Trigger bias={Defaults.SEARCH_BIAS:.2f}] {tb['cases']} 条 | Precision={tb['precision']} "
+              f"Recall={tb['recall']} | 漏搜率={tb['漏搜率']} 过度搜索率={tb['过度搜索率']}")
 
     d = run_depth()
     print(f"\n[Depth] {d['cases']} 条 | 命中率={d['命中率']} ({d['命中']}/{d['cases']})")

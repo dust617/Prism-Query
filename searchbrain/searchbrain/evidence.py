@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import email.utils as _email_utils
 import re as _re
 from dataclasses import replace
 from urllib.parse import urlsplit
@@ -15,25 +16,55 @@ from .models import Evidence, InfoGap, ProviderResult, SearchItem, SearchLevel, 
 from .policy import _NEWS
 
 _OFFICIAL_HOSTS = (
-    "openai.com", "anthropic.com", "bigmodel.cn", "aliyun.com", "azure.com",
-    "aws.amazon.com", "google.com", "microsoft.com", "firecrawl.dev", "exa.ai",
-    "tavily.com", "python.org", "astral.sh", "tauri.app", "electronjs.org",
-    "opencode.ai", "rust-lang.org", "kubernetes.io", "nodejs.org", "mozilla.org",
-    "w3.org", "voidtools.com", "keenable.ai", "parallel.ai", "deepseek.com",
+    "openai.com", "anthropic.com", "claude.com", "bigmodel.cn", "aliyun.com", "azure.com",
+    "aws.amazon.com", "developers.google.com", "cloud.google.com", "ai.google.dev",
+    "blog.google", "support.google.com", "research.google", "microsoft.com",
+    "firecrawl.dev", "exa.ai", "tavily.com", "python.org", "astral.sh", "tauri.app",
+    "electronjs.org", "opencode.ai", "rust-lang.org", "kubernetes.io", "nodejs.org",
+    "mozilla.org", "w3.org", "voidtools.com", "keenable.ai", "parallel.ai", "deepseek.com",
     "artificialanalysis.ai",
 )
 
 
 def _web_host(url: str) -> str:
+    if not isinstance(url, str):
+        return ""
+    u = url.strip()
+    if not u or any(ch.isspace() for ch in u):
+        return ""
     try:
-        parsed = urlsplit(url)
-        return (parsed.hostname or "").casefold().rstrip(".") if parsed.scheme in ("http", "https") else ""
+        parsed = urlsplit(u)
+        _ = parsed.port
+        host = (parsed.hostname or "").casefold().rstrip(".")
+        if parsed.scheme not in ("http", "https") or not host or any(ch.isspace() for ch in host):
+            return ""
+        return host
     except ValueError:
         return ""
 
 
 def _under(host: str, domains: tuple[str, ...]) -> bool:
     return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def _parse_date(raw: object) -> _dt.date | None:
+    """兼容 ISO-8601（YYYY-MM-DD...）与 RSS RFC-2822（Sun, 20 Dec 2026 ...）。"""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return _dt.date.fromisoformat(text[:10])
+    except ValueError:
+        pass
+    try:
+        dt = _email_utils.parsedate_to_datetime(text)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(_dt.timezone.utc)
+        return dt.date()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def filter_items(items: list[SearchItem], request: SearchRequest) -> list[SearchItem]:
@@ -47,11 +78,11 @@ def filter_items(items: list[SearchItem], request: SearchRequest) -> list[Search
         if not host or (include and not _under(host, include)) or _under(host, exclude):
             continue
         if request.freshness_days:
-            try:
-                date = _dt.date.fromisoformat(str(item.published_at)[:10])
-            except ValueError:
+            date = _parse_date(item.published_at)
+            if date is None:
                 continue
-            if not 0 <= (today - date).days <= request.freshness_days:
+            # 允许 1 天时区偏差（如 UTC+8 当天新闻相对 UTC 可能相差 +1 天）。
+            if not -1 <= (today - date).days <= request.freshness_days:
                 continue
         out.append(item)
     return out
@@ -68,9 +99,11 @@ def _source_type(url: str) -> str:
         return "official_docs"
     if _under(host, ("x.com", "twitter.com", "weibo.com", "threads.net", "reddit.com", "t.me", "facebook.com")):
         return "social"
-    if _under(host, ("github.com", "stackoverflow.com", "zhihu.com", "v2ex.com", "discord.com")) or host.startswith("forum."):
+    if _under(host, ("github.com", "stackoverflow.com", "zhihu.com", "v2ex.com",
+                     "discord.com", "news.ycombinator.com")) or host.startswith("forum."):
         return "community"
-    if _under(host, ("gitlab.com", "arxiv.org", "readthedocs.io")) or host.startswith(("docs.", "developers.", "developer.")):
+    if _under(host, ("gitlab.com", "arxiv.org", "readthedocs.io", "openalex.org",
+                     "doi.org", "wikipedia.org", "endoflife.date")) or host.startswith(("docs.", "developers.", "developer.")):
         return "technical"
     if _NEWS.search(host):
         return "news"
@@ -127,8 +160,9 @@ def _fair_slice(items: list[Evidence], limit: int) -> list[Evidence]:
     return out
 
 
-def dedupe(evidences: list[Evidence], max_items: int = 8) -> list[Evidence]:
-    """按 url 去重；多 Provider、多子查询时轮转保留，不让先到的结果占满名额。"""
+def dedupe(evidences: list[Evidence], max_items: int = 8,
+           preserve_batches: int = 0) -> list[Evidence]:
+    """按 url 去重；同 URL 下正常命中整体替换旧壳页；优先保留非壳页及计划槽位。"""
     unique: dict[str, Evidence] = {}
     order: list[str] = []
     for e in evidences:
@@ -136,34 +170,75 @@ def dedupe(evidences: list[Evidence], max_items: int = 8) -> list[Evidence]:
         if prev is None:
             unique[e.url] = e
             order.append(e.url)
+            continue
+        new_thin = bool(_THIN_PAGE.search(f"{e.title} {e.snippet}"))
+        old_thin = bool(_THIN_PAGE.search(f"{prev.title} {prev.snippet}"))
+        if old_thin and not new_thin:
+            # 正常命中整体替换旧壳页（含 title/provider/batch），避免失败源冒领备用源证据
+            unique[e.url] = e
+        elif not old_thin and new_thin:
+            continue
         elif len(e.snippet) > len(prev.snippet):
-            # The same page may have been fetched again for a richer excerpt.
             unique[e.url] = replace(prev, snippet=e.snippet)
-    by_src: dict[str, list[Evidence]] = {}
-    for url in order:
-        e = unique[url]
-        by_src.setdefault(e.provider, []).append(e)
-    if not by_src:
-        return []
-    if len(by_src) == 1:
-        return _fair_slice(next(iter(by_src.values())), max_items)
-    # 轮转保证公平，稀疏来源没用完的名额可以由其他来源补足。
-    taken = [(src, _fair_slice(items, max_items)) for src, items in by_src.items()]
-    out: list[Evidence] = []
-    cursors = [0] * len(taken)
-    while len(out) < max_items:
-        moved = False
-        for i, (_src, items) in enumerate(taken):
-            cur = cursors[i]
-            if cur < len(items):
-                out.append(items[cur])
-                cursors[i] = cur + 1
-                moved = True
-                if len(out) >= max_items:
-                    break
-        if not moved:
-            break
-    return out
+
+    def _canon_src(provider: str) -> str:
+        return "exa" if provider == "exa_mcp" else provider
+
+    def _slice_pool(pool_urls: list[str], limit: int,
+                    picked_sources: set[str] | None = None) -> list[Evidence]:
+        if limit <= 0 or not pool_urls:
+            return []
+        by_src: dict[str, list[Evidence]] = {}
+        for url in pool_urls:
+            e = unique[url]
+            by_src.setdefault(e.provider, []).append(e)
+        if len(by_src) == 1:
+            return _fair_slice(next(iter(by_src.values())), limit)
+        # 保底槽位之后，优先把剩余名额分给尚未入选的独立来源（归一化 exa/exa_mcp），
+        # 再照原出现顺序轮转已有来源，避免首源多条结果挤掉补搜的新来源。
+        ordered_items = list(by_src.items())
+        if picked_sources:
+            ordered_items.sort(key=lambda kv: (not kv[0], _canon_src(kv[0]) in picked_sources))
+        taken = [(src, _fair_slice(items, limit)) for src, items in ordered_items]
+        out: list[Evidence] = []
+        cursors = [0] * len(taken)
+        while len(out) < limit:
+            moved = False
+            for i, (_src, items) in enumerate(taken):
+                cur = cursors[i]
+                if cur < len(items):
+                    out.append(items[cur])
+                    cursors[i] = cur + 1
+                    moved = True
+                    if len(out) >= limit:
+                        break
+            if not moved:
+                break
+        return out
+
+    good_urls = [u for u in order if not _THIN_PAGE.search(f"{unique[u].title} {unique[u].snippet}")]
+    thin_urls = [u for u in order if _THIN_PAGE.search(f"{unique[u].title} {unique[u].snippet}")]
+
+    picked: list[Evidence] = []
+    used_urls: set[str] = set()
+    # 多对象计划时，先为每个已命中的计划槽位（1..preserve_batches）保底留 1 条有效证据，
+    # 避免后续补搜原题（高 batch）在 max_results 紧张时挤掉计划内对象。
+    if preserve_batches > 1 and max_items > 0:
+        for slot in range(1, preserve_batches + 1):
+            if len(picked) >= max_items:
+                break
+            hit_u = next((u for u in good_urls if u not in used_urls and unique[u].batch == slot), None)
+            if hit_u is not None:
+                picked.append(unique[hit_u])
+                used_urls.add(hit_u)
+    picked_sources = {_canon_src(e.provider) for e in picked if e.provider}
+    rem_good = [u for u in good_urls if u not in used_urls]
+    if len(picked) < max_items and rem_good:
+        picked.extend(_slice_pool(rem_good, max_items - len(picked), picked_sources))
+    if len(picked) < max_items and thin_urls:
+        picked_sources = {_canon_src(e.provider) for e in picked if e.provider}
+        picked.extend(_slice_pool(thin_urls, max_items - len(picked), picked_sources))
+    return picked
 
 
 # 证据层 source_type 标签 → Source Policy 偏好表键：
@@ -271,12 +346,36 @@ def blended_relevance(query: str, evidence: Evidence) -> float:
 _THIN_PAGE = _re.compile(
     r"fallback|enable javascript|just a moment|access denied|please enable|交互式内容",
     _re.I)
+_URL_OR_DOMAIN = _re.compile(
+    r"https?://\S+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|cn|br|mx|uk|de|fr|jp)\b",
+    _re.I,
+)
 _OTHER_LOCALE = _re.compile(
-    r"https?://[^/\s]+/(?:ja|jp|fr|ro|de|ko|pt-br|pt|es|ru|pl|it|nl|vi|th|id)(?:/|[?#]|$)",
+    r"https?://[^/\s]+/(?P<loc>ja|jp|fr|ro|de|ko|pt-br|pt|es-419|es|ru|pl|it|nl|vi|th|id)(?:/|[?#]|$)",
     _re.I)
+_QUERY_PT_CHARS = _re.compile(r"[ãõçÃÕÇ]")
+_QUERY_ES_CHARS = _re.compile(r"[ñ¿¡Ñ]")
+_QUERY_PT_WORDS = _re.compile(
+    r"\b(?:não|uma|com|mais|onde|quando|assinatura|preço|você|também|já|"
+    r"novela|microdrama|brasil|notícias|brasileir[oa])\b", _re.I)
+_QUERY_ES_WORDS = _re.compile(
+    r"\b(?:con|más|dónde|cuándo|precio|usted|también|ya|"
+    r"mercado mexicano|mexican[oa]|español)\b", _re.I)
 _STALE_LISTING = _re.compile(r"previous-releases|old-releases", _re.I)
 _WANTS_CURRENT = _re.compile(r"当前|最新|现在|稳定版|lts|current|latest", _re.I)
 _FORUM_DUMP = _re.compile(r"发表于|【摘要】|楼主")
+
+
+def detect_locale_lang(query: str) -> str:
+    """统一语种识别（zh / pt / es / en）：先剔除 URL 与 .com 域名，避免路径中文或 .com 误判。"""
+    cleaned = _URL_OR_DOMAIN.sub(" ", query or "")
+    if _re.search(r"[\u4e00-\u9fff]", cleaned):
+        return "zh"
+    if _QUERY_PT_CHARS.search(cleaned) or _QUERY_PT_WORDS.search(cleaned):
+        return "pt"
+    if _QUERY_ES_CHARS.search(cleaned) or _QUERY_ES_WORDS.search(cleaned):
+        return "es"
+    return "en"
 
 
 def presentation_factor(query: str, evidence: Evidence) -> float:
@@ -285,9 +384,14 @@ def presentation_factor(query: str, evidence: Evidence) -> float:
     blob = f"{evidence.title} {evidence.snippet}"
     if _THIN_PAGE.search(blob):
         factor *= 0.35
-    if _OTHER_LOCALE.search(evidence.url or "") and (
-            _re.search(r"[\u4e00-\u9fff]", query) or _re.search(r"[A-Za-z]", query)):
-        factor *= 0.55
+    loc_match = _OTHER_LOCALE.search(evidence.url or "")
+    if loc_match and (_re.search(r"[\u4e00-\u9fff]", query) or _re.search(r"[A-Za-z]", query)):
+        loc = loc_match.group("loc").lower()
+        q_lang = detect_locale_lang(query)
+        # 葡语/西语查询自己的本地路径不降权；中英文查询才压低外语镜像。
+        if not ((q_lang == "pt" and loc in ("pt", "pt-br"))
+                or (q_lang == "es" and loc in ("es", "es-419"))):
+            factor *= 0.55
     url = evidence.url or ""
     if _WANTS_CURRENT.search(query) and _STALE_LISTING.search(url):
         factor *= 0.45

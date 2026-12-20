@@ -18,19 +18,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
 
+from .config import env_bool
 from .models import ProviderResult, SearchItem
 from .trigger import is_time_sensitive
 
 _DEFAULT_DIR = str(Path.home() / ".searchbrain" / "cache")
+_KEY_NAME = re.compile(r"^[0-9a-f]{40}$")
+_SWEEP_EVERY = 20
+_SWEEP_COUNT = 0
 
 
 def _dir() -> Path:
-    return Path(os.environ.get("SEARCHBRAIN_CACHE_DIR", _DEFAULT_DIR))
+    raw = os.environ.get("SEARCHBRAIN_CACHE_DIR", "").strip()
+    return Path(raw) if raw else Path(_DEFAULT_DIR)
 
 
 def _ttl() -> float:
@@ -38,7 +45,7 @@ def _ttl() -> float:
 
 
 def disabled() -> bool:
-    return bool(os.environ.get("SEARCHBRAIN_DISABLE_CACHE"))
+    return env_bool("SEARCHBRAIN_DISABLE_CACHE", False)
 
 
 def _key(provider: str, query: str, mode: str, max_results: int) -> str:
@@ -64,15 +71,53 @@ def _to_dict(result: ProviderResult) -> dict:
     }
 
 
+def _safe_finite(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        out = float(val)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _from_dict(d: dict) -> ProviderResult:
+    if not isinstance(d, dict):
+        raise ValueError("invalid cached result")
+    raw_items = d.get("items", [])
+    if not isinstance(raw_items, list):
+        raise ValueError("invalid cached items")
+    items: list[SearchItem] = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        url = it.get("url")
+        if not isinstance(url, str) or not url.strip():
+            continue
+        title = it.get("title")
+        snippet = it.get("snippet")
+        source = it.get("source")
+        pub = it.get("published_at")
+        score = _safe_finite(it.get("score", 0.0))
+        items.append(SearchItem(
+            title=title if isinstance(title, str) else url,
+            url=url.strip(),
+            snippet=snippet if isinstance(snippet, str) else "",
+            source=source if isinstance(source, str) else "",
+            published_at=pub if isinstance(pub, str) else None,
+            score=score if score is not None else 0.0,
+        ))
+    ans = d.get("answer")
+    lat = _safe_finite(d.get("latency_ms", 0))
+    cost = _safe_finite(d.get("estimated_cost", 0.0))
     return ProviderResult(
-        provider=d.get("provider", ""),
-        query=d.get("query", ""),
-        items=[SearchItem(**it) for it in d.get("items", [])],
-        answer=d.get("answer"),
-        latency_ms=d.get("latency_ms", 0),
-        estimated_cost=d.get("estimated_cost", 0.0),
-        raw_metadata=d.get("raw_metadata", {}),
+        provider=d.get("provider", "") if isinstance(d.get("provider"), str) else "",
+        query=d.get("query", "") if isinstance(d.get("query"), str) else "",
+        items=items,
+        answer=ans if isinstance(ans, str) else None,
+        latency_ms=int(lat) if lat is not None else 0,
+        estimated_cost=cost if (cost is not None and cost >= 0) else 0.0,
+        raw_metadata=d.get("raw_metadata", {}) if isinstance(d.get("raw_metadata"), dict) else {},
     )
 
 
@@ -98,12 +143,16 @@ def get(provider: str, query: str, mode: str,
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        if time.time() - float(data["ts"]) > min(float(data["ttl"]), _ttl_for(query)):
+        if not isinstance(data, dict):
+            return None
+        ts = _safe_finite(data.get("ts"))
+        ttl = _safe_finite(data.get("ttl"))
+        if ts is None or ttl is None or time.time() - ts > min(ttl, _ttl_for(query)):
             return None
         result = _from_dict(data["result"])
         if result.provider != provider:
             return None
-    except (ValueError, TypeError, AttributeError, KeyError, OSError):
+    except (ValueError, TypeError, AttributeError, KeyError, OSError, OverflowError, RecursionError):
         return None
     # 命中：本次没有新花费/新耗时，避免用量日志与 trace 重复统计
     result.estimated_cost = 0.0
@@ -116,9 +165,40 @@ def get(provider: str, query: str, mode: str,
     return result
 
 
+def _sweep_expired(max_scan: int = 128) -> None:
+    """机会式清理过期缓存文件：只删符合 40 位 sha1 缓存键且结构完整已过期的条目，未知/损坏文件一律跳过。"""
+    d = _dir()
+    if not d.exists() or max_scan <= 0:
+        return
+    now = time.time()
+    scanned = 0
+    for p in d.glob("*.json"):
+        if scanned >= max_scan:
+            break
+        if not _KEY_NAME.match(p.stem):
+            continue
+        scanned += 1
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            ts = _safe_finite(data.get("ts"))
+            ttl = _safe_finite(data.get("ttl"))
+            res = data.get("result")
+            if (ts is not None and ttl is not None
+                    and isinstance(res, dict)
+                    and isinstance(res.get("provider"), str) and res["provider"].strip()
+                    and isinstance(res.get("items"), list)
+                    and now - ts > ttl):
+                p.unlink(missing_ok=True)
+        except (ValueError, TypeError, KeyError, OSError, OverflowError, RecursionError):
+            continue
+
+
 def put(provider: str, query: str, mode: str, max_results: int,
         result: ProviderResult) -> None:
     """写入缓存。关闭状态 / 空结果不写。时效敏感写短 TTL。"""
+    global _SWEEP_COUNT
     if disabled():
         return
     if not result.items and not result.answer:
@@ -133,6 +213,9 @@ def put(provider: str, query: str, mode: str, max_results: int,
             json.dump(payload, f, ensure_ascii=False, default=str)
         temp.replace(_path(_key(provider, query, mode, max_results)))
         temp = None
+        _SWEEP_COUNT += 1
+        if _SWEEP_COUNT % _SWEEP_EVERY == 0:
+            _sweep_expired()
     except (OSError, TypeError, ValueError):
         pass  # 缓存失败不影响主流程
     finally:

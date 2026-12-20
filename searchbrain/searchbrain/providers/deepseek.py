@@ -12,6 +12,7 @@ from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
 from .base import SearchProvider
+from .keyless_specialists import _embedded_error
 
 _URL = "https://api.deepseek.com/responses"
 
@@ -47,8 +48,11 @@ class DeepSeekProvider(SearchProvider):
                 data = json.loads(r.read().decode())
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": str(exc)})
-        # 提取 web_search_call（自动改写的查询）和最终文本
+                                  raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
+        emb = _embedded_error(data)
+        if emb:
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": emb})
         rewritten = []
         text = ""
         for o in data.get("output", []):

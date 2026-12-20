@@ -55,7 +55,7 @@ class DuckDuckGoProvider(SearchProvider):
                 status = r.status
         except Exception as exc:
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": str(exc)[:200]})
+                                  raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
 
         links = _RE_LINK.findall(page)
         if not links and (status == 202 or "anomaly-modal" in page or "challenge-form" in page):

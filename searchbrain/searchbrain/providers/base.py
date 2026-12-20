@@ -5,47 +5,26 @@
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
+from urllib.parse import urlsplit
 
-from ..models import ProviderResult, SearchRequest
+from ..models import ProviderResult, SearchItem, SearchRequest
 
 
 class SearchProvider(ABC):
     name: str = ""
-    # 统一能力标签（不再把所有东西都当“搜索引擎”）：
-    #   search_web      通用网页搜索
-    #   search_social   社媒/舆情搜索（X/Reddit/论坛）
-    #   search_code     GitHub/代码搜索
-    #   fetch_url       抓取指定 URL
-    #   extract_page    网页结构化提取
-    #   crawl_site      整站/列表抓取
-    #   research        多步深度研究
-    #   answer_with_citations  问答+逐条引用
     capabilities: set[str] = set()
-    # 成本档：low / medium / high
     cost_level: str = "medium"
-    # 深度档（S3/S4）用的成本档；None = 沿用 cost_level。
-    # 2026-10-24：给"按次现金"的源用——随手查（S1/S2）先让额度源上，但深度
-    # 研究/重要问题允许它按本身质量竞争（贵不等于不能用）。
     cost_level_deep: str | None = None
-    # 延迟档（实测中位延迟）：fast <1s / medium 1-6s / slow >10s。
-    # 慢源（模型型联网搜索）在浅层档位会被降权，只在 S3/S4 深度档参与，
-    # 避免一次 70s+ 的超时把整个搜索拖垮。
     latency_class: str = "medium"
-    # 证据产出形态：
-    #   "urls"        返回可进证据层的 URL 列表（默认）
-    #   "answer_only" 只返回答案文本、拿不到 URL（无法做引用/交叉验证）
     evidence_mode: str = "urls"
-    # 计费形态（决定"额度不用白不用"的偏好）：
-    #   "free"       完全免费（免 key 源）
-    #   "quota"      有月度/每日额度或套餐，额度内零边际成本（用掉不额外花钱）
-    #   "per_search" 按次/按量计费，每次都是真实现金支出
     billing: str = "quota"
-    # 搜索 API 通常没有幂等键：超时后盲目重发可能重复扣次/扣费。
-    # 只有明确保证幂等的 Provider 才可将它设为 True。
     retry_safe: bool = False
 
     @abstractmethod
@@ -64,50 +43,86 @@ class SearchProvider(ABC):
 
 # 注册表：name -> provider 实例（由 register.py 或各模块填充）
 _PROVIDERS: dict[str, SearchProvider] = {}
+_PROVIDERS_LOCK = threading.Lock()
 
 
 def register(provider: SearchProvider) -> None:
-    _PROVIDERS[provider.name] = provider
+    with _PROVIDERS_LOCK:
+        _PROVIDERS[provider.name] = provider
 
 
 def get(name: str) -> Optional[SearchProvider]:
-    return _PROVIDERS.get(name)
+    with _PROVIDERS_LOCK:
+        return _PROVIDERS.get(name)
 
 
 def available() -> list[SearchProvider]:
-    return list(_PROVIDERS.values())
+    with _PROVIDERS_LOCK:
+        return list(_PROVIDERS.values())
 
 
 # ---------------------------------------------------------------------------
-# 失败判定 / 熔断 / 重试（并发与频繁调用下的健壮性层）
+# 失败判定 / 熔断 / 重试 / 契约消毒（并发与频繁调用下的健壮性层）
 # ---------------------------------------------------------------------------
-# 瞬时类错误：网络抖动、限流(429)、上游 5xx、超时、连接重置。这些值得重试。
 _TRANSIENT_MARKERS = (
     "429", "503", "502", "504", "500", "timeout", "timed out",
     "please retry", "too many requests", "rate limit", "connection reset",
     "connection refused", "connection aborted", "econnreset", "eof",
     "remote end", "temporarily", "temporarily unavailable",
 )
-# 认证/权限类错误：凭据失效，重试无意义，直接熔断更长。
 _AUTH_MARKERS = ("401", "403", "unauthorized", "forbidden", "invalid key",
                  "invalid api key", "auth", "no key")
 
-# 连续失败多少次触发熔断
 BREAK_FAILS = 3
-# 瞬时错误熔断冷却（秒）
 BREAK_COOLDOWN = 90
-# 认证/权限错误熔断冷却（秒，凭据问题通常等用户修复，冷却更久）
 AUTH_COOLDOWN = 600
 
-# 熔断器：name -> {"fails": int, "until": float(epoch)}
+# 熔断器：name -> {"fails": int, "until": float(epoch), "gen": int}
 _BREAKER: dict[str, dict] = {}
 _BREAKER_LOCK = threading.Lock()
 
 
+def _safe_float(val: object, default: float = 0.0) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    try:
+        out = float(val)
+    except (OverflowError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _valid_http_url(url: object) -> str | None:
+    if not isinstance(url, str):
+        return None
+    u = url.strip()
+    if not u or any(ch.isspace() for ch in u):
+        return None
+    try:
+        parsed = urlsplit(u)
+        _ = parsed.port  # 触发非法非数字端口校验
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if any(ch.isspace() for ch in parsed.hostname):
+        return None
+    return u
+
+
 def error_of(result: ProviderResult) -> str:
-    """取 ProviderResult 的错误信息；无错误返回空串。"""
+    """取 ProviderResult 的错误信息（始终归一为 str）；无错误返回空串。"""
     meta = result.raw_metadata if isinstance(result.raw_metadata, dict) else {}
-    return meta.get("error") or ""
+    raw = meta.get("error")
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, dict):
+        code = raw.get("code")
+        msg = raw.get("message") or raw.get("error") or str(raw)
+        return f"{code} {msg}".strip() if code is not None else str(msg)
+    return str(raw)
 
 
 def is_failure(result: ProviderResult) -> bool:
@@ -125,22 +140,72 @@ def _is_auth(err: str) -> bool:
     return any(m in e for m in _AUTH_MARKERS)
 
 
-def _record_failure(name: str, err: str, open_now: bool = False,
-                    cooldown: float = BREAK_COOLDOWN) -> None:
-    with _BREAKER_LOCK:
-        d = _BREAKER.setdefault(name, {"fails": 0, "until": 0.0})
-        d["fails"] += 1
-        # 认证错误（或累计达到阈值）→ 打开熔断
-        if open_now or d["fails"] >= BREAK_FAILS:
-            d["until"] = time.time() + cooldown
-
-
-def _record_success(name: str) -> None:
+def _breaker_gen(name: str) -> int:
+    """获取当前熔断代次（锁内严格单调递增，彻底消除 Windows 15.6ms 时钟分辨率竞态）。"""
     with _BREAKER_LOCK:
         d = _BREAKER.get(name)
-        if d:
-            d["fails"] = 0
-            d["until"] = 0.0
+        return int(d.get("gen", 0)) if d else 0
+
+
+class CallGuard:
+    """单次外层调用的取消与熔断结算守卫（所有读写均受 _BREAKER_LOCK 原子保护）。
+
+    确保同一外层调用的正常完成与外层硬超时最多结算一次熔断账目。
+    """
+    __slots__ = ("cancelled", "completed", "settled_current", "event")
+
+    def __init__(self) -> None:
+        self.cancelled: bool = False
+        self.completed: bool = False
+        self.settled_current: bool = False
+        self.event = threading.Event()
+
+
+def _record_failure_locked(name: str, err: str, open_now: bool = False,
+                           cooldown: float = BREAK_COOLDOWN) -> None:
+    now = time.time()
+    d = _BREAKER.setdefault(name, {"fails": 0, "until": 0.0, "gen": 0})
+    d["fails"] += 1
+    d["gen"] = int(d.get("gen", 0)) + 1
+    if open_now or d["fails"] >= BREAK_FAILS:
+        # 绝不缩短已有更长冷却窗口
+        d["until"] = max(d.get("until", 0.0), now + cooldown)
+
+
+def _record_failure(name: str, err: str, open_now: bool = False,
+                    cooldown: float = BREAK_COOLDOWN,
+                    guard: CallGuard | None = None,
+                    final: bool = True) -> bool:
+    with _BREAKER_LOCK:
+        if guard is not None:
+            if guard.cancelled or guard.completed or guard.settled_current:
+                return False
+            guard.settled_current = True
+            if final:
+                guard.completed = True
+        _record_failure_locked(name, err, open_now=open_now, cooldown=cooldown)
+        return True
+
+
+def _record_success(name: str, expected_gen: int | None = None,
+                    guard: CallGuard | None = None) -> bool:
+    """仅当在途期间未发生新故障（代次一致）且未取消、无未到期冷却时清理故障记录。"""
+    with _BREAKER_LOCK:
+        if guard is not None:
+            if guard.cancelled or guard.completed or guard.settled_current:
+                return False
+            guard.settled_current = True
+            guard.completed = True
+        d = _BREAKER.get(name)
+        if not d:
+            return True
+        if expected_gen is not None and int(d.get("gen", 0)) != expected_gen:
+            return True
+        if d.get("until", 0.0) > time.time():
+            return True
+        d["fails"] = 0
+        d["until"] = 0.0
+        return True
 
 
 def is_open(name: str) -> bool:
@@ -150,57 +215,149 @@ def is_open(name: str) -> bool:
         return bool(d) and d["until"] and time.time() < d["until"]
 
 
+def sanitize_result(result: ProviderResult, fallback_name: str = "",
+                    fallback_query: str = "") -> ProviderResult:
+    """统一验证并清洗上游返回值，防止非字符串 URL/answer/NaN 成本等畸形字段穿透崩溃。"""
+    if not isinstance(result, ProviderResult):
+        return ProviderResult(provider=fallback_name, query=fallback_query,
+                              raw_metadata={"error": "invalid provider result type"})
+    meta = dict(result.raw_metadata) if isinstance(result.raw_metadata, dict) else {}
+    raw_items = result.items if isinstance(result.items, list) else None
+    had_raw_items = bool(raw_items)
+    clean_items: list[SearchItem] = []
+    if raw_items is not None:
+        for it in raw_items:
+            if not isinstance(it, SearchItem):
+                continue
+            url = _valid_http_url(it.url)
+            if not url:
+                continue
+            title = it.title.strip() if isinstance(it.title, str) and it.title.strip() else url
+            snippet = it.snippet if isinstance(it.snippet, str) else ""
+            source = it.source if isinstance(it.source, str) else (result.provider or fallback_name)
+            pub = it.published_at if isinstance(it.published_at, str) and it.published_at.strip() else None
+            score = _safe_float(it.score, 0.0)
+            clean_items.append(SearchItem(
+                title=title, url=url, snippet=snippet, source=source,
+                published_at=pub, score=score))
+
+    raw_answer = result.answer
+    had_bad_answer = raw_answer is not None and not isinstance(raw_answer, str)
+    clean_answer = raw_answer.strip() if isinstance(raw_answer, str) and raw_answer.strip() else None
+
+    clean_cost = _safe_float(result.estimated_cost, 0.0)
+    if clean_cost < 0:
+        clean_cost = 0.0
+    clean_latency = int(_safe_float(result.latency_ms, 0.0))
+
+    # 上游返回了非列表 items，或返回的全部条目/答案均畸形不可用 → 转为结构化失败以触发换源
+    malformed = (raw_items is None
+                 or (had_raw_items and not clean_items and clean_answer is None)
+                 or (had_bad_answer and not clean_items and clean_answer is None))
+    if malformed and not meta.get("error"):
+        meta["error"] = "malformed provider result"
+        clean_cost = 0.0
+
+    return ProviderResult(
+        provider=result.provider if isinstance(result.provider, str) and result.provider else fallback_name,
+        query=result.query if isinstance(result.query, str) else fallback_query,
+        items=clean_items,
+        answer=clean_answer,
+        latency_ms=clean_latency,
+        estimated_cost=clean_cost,
+        raw_metadata=meta,
+    )
+
+
+_cancel_var: ContextVar[CallGuard | None] = ContextVar("search_cancel_guard", default=None)
+
+
+@contextmanager
+def cancel_scope(guard: CallGuard):
+    """绑定当前搜索调用的取消与结算守卫（不改变 search_with_retry 签名，线程安全隔离）。"""
+    token = _cancel_var.set(guard)
+    try:
+        yield
+    finally:
+        _cancel_var.reset(token)
+
+
+def record_timeout_failure(name: str, guard: CallGuard | None = None) -> bool:
+    """外层硬超时触发时在 _BREAKER_LOCK 内原子取消并结算一次故障，杜绝与工作线程重复记账。"""
+    with _BREAKER_LOCK:
+        if guard is not None:
+            guard.cancelled = True
+            guard.event.set()
+            if guard.completed or guard.settled_current:
+                guard.completed = True
+                return False
+            guard.completed = True
+            guard.settled_current = True
+        _record_failure_locked(name, "provider hard timeout")
+        return True
+
+
 def search_with_retry(provider: SearchProvider, request: SearchRequest,
                       retries: int = 2) -> ProviderResult:
-    """调用 Provider 并做指数退避重试 + 熔断。
-
-    - 熔断打开 → 直接返回错误结果，不再发起无谓请求。
-    - 限流时立即冷却；5xx/超时/连接重置等仅在 Provider 明确 `retry_safe` 时退避重试。
-    - 认证错误（401/403）→ 立即熔断（更久冷却），重试无意义。
-    - 连续达到 BREAK_FAILS 次失败 → 打开熔断，避免对限流源反复轰炸。
-    """
+    """调用 Provider 并做消毒、指数退避重试与熔断。"""
     name = provider.name
-    # 非幂等搜索在服务端已接受、客户端却超时的场景下可能已消耗额度；
-    # 不将同一请求自动重发。调用方可显式提交一条新请求。
+    guard = _cancel_var.get()
     if not provider.retry_safe:
         retries = 0
     if is_open(name):
+        if guard is not None:
+            with _BREAKER_LOCK:
+                guard.completed = True
         return ProviderResult(provider=name, query=request.query,
                               raw_metadata={"error": "circuit_open"})
     result: ProviderResult | None = None
     last_err = ""
     for attempt in range(retries + 1):
+        if guard is not None:
+            with _BREAKER_LOCK:
+                if guard.cancelled or guard.completed:
+                    return ProviderResult(provider=name, query=request.query,
+                                          raw_metadata={"error": "cancelled"})
+                guard.settled_current = False
+                d = _BREAKER.get(name)
+                gen_before = int(d.get("gen", 0)) if d else 0
+        else:
+            gen_before = _breaker_gen(name)
         try:
-            result = provider.search(request)
-        except OSError as exc:
-            # 一些 Provider 会抛出网络异常而不是返回结果；仍要走统一的失败计数与换源。
-            result = ProviderResult(provider=name, query=request.query,
-                                    raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
+            raw_res = provider.search(request)
+        except Exception as exc:
+            raw_res = ProviderResult(provider=name, query=request.query,
+                                     raw_metadata={"error": str(exc)[:200] or type(exc).__name__})
+        result = sanitize_result(raw_res, fallback_name=name, fallback_query=request.query)
         err = error_of(result)
         if not err:
-            _record_success(name)
+            _record_success(name, expected_gen=gen_before, guard=guard)
             return result
         last_err = err
-        # 公共搜索池明确给出限流窗口时，直接换源，避免连续消耗查询预算。
         retry_after = (result.raw_metadata.get("retry_after_s")
                        if isinstance(result.raw_metadata, dict) else None)
         if isinstance(retry_after, int) and retry_after > 0:
-            _record_failure(name, err, open_now=True, cooldown=min(retry_after, 86400))
+            _record_failure(name, err, open_now=True, cooldown=min(retry_after, 86400),
+                            guard=guard, final=True)
             return result
         if "429" in err or "rate limit" in err.lower():
-            _record_failure(name, err, open_now=True)
+            _record_failure(name, err, open_now=True, guard=guard, final=True)
             return result
-        # 认证/权限错误：不重试，立即熔断（等待凭据修复）
         if _is_auth(err):
-            _record_failure(name, err, open_now=True, cooldown=AUTH_COOLDOWN)
+            _record_failure(name, err, open_now=True, cooldown=AUTH_COOLDOWN,
+                            guard=guard, final=True)
             return result
-        # 非瞬时未知错误：轻微计失败，不重试（避免打无效请求）
         if not is_transient(err):
-            _record_failure(name, err)
+            _record_failure(name, err, guard=guard, final=True)
             return result
-        # 瞬时错误：退避后重试
-        _record_failure(name, err)
+        if not _record_failure(name, err, guard=guard, final=(attempt == retries)):
+            return result
         if attempt < retries:
-            time.sleep(0.5 * (2 ** attempt))
+            backoff = 0.5 * (2 ** attempt)
+            if guard is not None:
+                if guard.event.wait(timeout=backoff):
+                    return result
+            else:
+                time.sleep(backoff)
     return result or ProviderResult(provider=name, query=request.query,
                                     raw_metadata={"error": last_err or "unknown"})

@@ -15,7 +15,8 @@ import urllib.request
 from ..config import get_key
 from ..models import ProviderResult, SearchItem, SearchRequest
 from ..timing import timeout
-from .base import SearchProvider
+from .base import SearchProvider, _safe_float
+from .keyless_specialists import _embedded_error
 
 _SEARCH = "https://api.exa.ai/search"
 _ANSWER = "https://api.exa.ai/answer"
@@ -45,7 +46,10 @@ class ExaProvider(SearchProvider):
             self.name = "exa_mcp"
         # 有 key 走官方按次计费（$7/1k）；无 key 走托管 MCP 免费额度。
         self.billing = "per_search" if self._key else "free"
-        if not self._key:
+        if self._key:
+            self.estimated_unit_cost = 0.007
+        else:
+            self.estimated_unit_cost = 0.0
             self.cost_level = self.cost_level_deep = "low"
             self.capabilities = self.capabilities | {"free"}
 
@@ -57,20 +61,37 @@ class ExaProvider(SearchProvider):
                 "numResults": min(request.max_results, 10),
                 "type": "auto"}
         result = self._post(_SEARCH, body)
-        if result.get("error"):
+        emb = _embedded_error(result)
+        if emb:
             return ProviderResult(provider=self.name, query=request.query,
-                                  raw_metadata={"error": result["error"]})
+                                  raw_metadata={"error": emb})
+        raw_results = result.get("results")
+        if raw_results is not None and not isinstance(raw_results, list):
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": "malformed exa results"})
+        raw_results = raw_results or []
         items = []
-        for r_ in result.get("results", []):
+        for r_ in raw_results:
+            if not isinstance(r_, dict):
+                continue
+            url = r_.get("url")
+            if not isinstance(url, str) or not url.strip():
+                continue
+            title = r_.get("title")
+            text = r_.get("text") or r_.get("snippet") or ""
             items.append(SearchItem(
-                title=r_.get("title", ""),
-                url=r_.get("url", ""),
-                snippet=(r_.get("text") or r_.get("snippet") or "")[:300],
+                title=title if isinstance(title, str) and title.strip() else url,
+                url=url.strip(),
+                snippet=(text if isinstance(text, str) else "")[:800],
                 source=self.name,
-                score=float(r_.get("score") or 0.0),
+                score=_safe_float(r_.get("score"), 0.0),
             ))
+        if raw_results and not items:
+            return ProviderResult(provider=self.name, query=request.query,
+                                  raw_metadata={"error": "malformed exa results"},
+                                  estimated_cost=0.0)
         return ProviderResult(provider=self.name, query=request.query,
-                              items=items, estimated_cost=0.007)
+                              items=items, estimated_cost=0.007 if items else 0.0)
 
     def _search_mcp(self, request: SearchRequest) -> ProviderResult:
         """零配置：无 key 时经 Exa 托管 MCP 搜索（免费额度内）。"""
@@ -90,7 +111,7 @@ class ExaProvider(SearchProvider):
             with urllib.request.urlopen(req, timeout=timeout(8)) as r:
                 raw = r.read().decode("utf-8", "ignore")
         except Exception as exc:
-            msg = str(exc)
+            msg = str(exc) or type(exc).__name__
             if "403" in msg:
                 msg = "Exa MCP 403（UA 被拦/额度）；配置 EXA_API_KEY 走官方 API"
             elif "429" in msg:
@@ -117,7 +138,7 @@ class ExaProvider(SearchProvider):
             items.append(SearchItem(
                 title=m_t.group(1).strip() if m_t else url,
                 url=url,
-                snippet=content[:300],
+                snippet=content[:800],
                 source=self.name,
             ))
         return ProviderResult(provider=self.name, query=request.query,
@@ -169,4 +190,4 @@ class ExaProvider(SearchProvider):
             with urllib.request.urlopen(req, timeout=timeout(30)) as r:
                 return json.loads(r.read().decode())
         except Exception as exc:
-            return {"results": [], "error": str(exc)}
+            return {"results": [], "error": str(exc)[:200] or type(exc).__name__}
